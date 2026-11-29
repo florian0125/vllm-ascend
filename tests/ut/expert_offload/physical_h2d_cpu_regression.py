@@ -111,8 +111,9 @@ class Tests(unittest.TestCase):
   tree=ast.parse((D/'routed_experts.py').read_text());node=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='prepare_prefetch')
   outer=ast.parse('def make(mgr,layer,hidden_states):\n prefetch_started_early=False\n def placeholder(): pass\n return prepare_prefetch,lambda:prefetch_started_early\n').body[0];outer.body[1]=node
   scope=dict(env);exec(compile(ast.fix_missing_locations(ast.Module(body=[outer],type_ignores=[])),str(D/'routed_experts.py'),'exec'),scope)
-  events=[];old=object();context=NS(native_channel=7);published=object();task=NS(_host_context=context,_input_published_event=published)
-  torch.npu.current_stream=lambda:NS(wait_event=lambda event:events.append(('input-join',event)))
+  events=[];old=object();context=NS(native_channel=7);published=object();task=NS(_host_context=context,join_input_stream=lambda:events.append(('input-join',published)))
+  prefetch=types.ModuleType('vllm_ascend.expert_offload.native_prefetch')
+  definitions(D/'native_prefetch.py',{'prefetch_after_demand'},prefetch.__dict__);sys.modules[prefetch.__name__]=prefetch
   for enabled in (False,True):
    events.clear();mgr=NS(offload_config=NS(expert_prefetch_enabled=enabled),_prefetch_demand_context=old)
    mgr.trigger_next_layer_prefetch=lambda *args:events.append(('predict',mgr._prefetch_demand_context))
@@ -149,7 +150,7 @@ class Tests(unittest.TestCase):
     class Ready:
      def record(self,stream):
       assert real_torch.equal(mapping,expected);assert real_torch.all(f.layer.w13_weight[0]==13).item();assert real_torch.all(f.layer.w2_weight[1]==21).item();events.append(('ready',))
-    req=NS(transfer=NS(layer=f.layer,layer_idx=0),loads=[(0,2),(1,0)],mapping_host=expected,mapping_device=mapping,mapping_task=module.prepare_mapping_copy(expected,mapping),ready=Ready(),timing={} if timed else None)
+    req=NS(transfer=NS(layer=f.layer,layer_idx=0),loads=[(0,2),(1,0)],mapping_host=expected,mapping_device=mapping,mapping_task=module.prepare_mapping_copy(expected,mapping),ready=Ready(),recorded=None,timing={} if timed else None)
     process(NS(manager=m,stream=object()),req)
     self.assertEqual([x[0] for x in events],['build','copy','build','copy','mapping','ready'])
     if timed:self.assertEqual(len(req.timing['expert_submissions']),2)

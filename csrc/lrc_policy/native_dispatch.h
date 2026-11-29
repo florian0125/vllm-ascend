@@ -53,18 +53,6 @@ class NativeHostPlanner {
 
   NativePlan plan(std::vector<std::vector<Id>> ids,
                   std::vector<std::vector<double>> weights, std::vector<Id> mapping) {
-    return plan_demand(std::move(ids), std::move(weights), std::move(mapping), true);
-  }
-
-  NativePlan plan_npu_demand(std::vector<std::vector<Id>> ids,
-                             std::vector<std::vector<double>> weights, std::vector<Id> mapping) {
-    return plan_demand(std::move(ids), std::move(weights), std::move(mapping), false);
-  }
-
- private:
-  NativePlan plan_demand(std::vector<std::vector<Id>> ids,
-                         std::vector<std::vector<double>> weights, std::vector<Id> mapping,
-                         bool cpu_compute) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (mapping.size() != size_t(experts_) || ids.size() != weights.size())
       throw std::invalid_argument("Host route/mapping shape mismatch");
@@ -87,8 +75,6 @@ class NativeHostPlanner {
         protected_ids.insert(e);
       }
     }
-    if (!cpu_compute && protected_ids.size() > size_t(slots_))
-      throw std::invalid_argument("NPU demand does not fit the resident expert slots");
     for (Id e = 0; e < experts_; ++e) scores_[e] = scores_[e] * 0.99 + counts[e];
     std::vector<Id> residents, cold, targets, missing;
     for (Id s = 0; s < slots_; ++s) if (owners[s] < 0) targets.push_back(s);
@@ -115,22 +101,18 @@ class NativeHostPlanner {
     const auto cpu_cost = [&](Id e) -> __int128 {
       return numerator_ + static_cast<__int128>(counts[e] - 1) * cpu_extra_cost_;
     };
-    Id n = missing.size();
-    if (cpu_compute) {
-      __int128 remaining_cpu = 0;
-      for (Id e : missing) remaining_cpu += cpu_cost(e);
-      const Id copy_unit = denominator_ - numerator_;
-      __int128 best_cost = std::max(remaining_cpu, static_cast<__int128>(npu_fixed_cost_));
-      n = 0;
-      const Id limit = std::min<Id>({Id(missing.size()), Id(targets.size()), max_transfers_});
-      for (Id copied = 1; copied <= limit; ++copied) {
-        remaining_cpu -= cpu_cost(missing[copied - 1]);
-        __int128 copy_cost = static_cast<__int128>(copied) * copy_unit + npu_fixed_cost_;
-        __int128 cost = std::max(remaining_cpu, copy_cost);
-        if (cost < best_cost) { best_cost = cost; n = copied; }
-      }
+    Id n = 0;
+    __int128 remaining_cpu = 0;
+    for (Id e : missing) remaining_cpu += cpu_cost(e);
+    const Id copy_unit = denominator_ - numerator_;
+    __int128 best_cost = std::max(remaining_cpu, static_cast<__int128>(npu_fixed_cost_));
+    const Id limit = std::min<Id>({Id(missing.size()), Id(targets.size()), max_transfers_});
+    for (Id copied = 1; copied <= limit; ++copied) {
+      remaining_cpu -= cpu_cost(missing[copied - 1]);
+      __int128 copy_cost = static_cast<__int128>(copied) * copy_unit + npu_fixed_cost_;
+      __int128 cost = std::max(remaining_cpu, copy_cost);
+      if (cost < best_cost) { best_cost = cost; n = copied; }
     }
-    if (n > Id(targets.size())) throw std::runtime_error("Missing eviction targets for NPU demand");
     NativePlan out{mapping, {}, std::move(ids), std::move(weights)};
     for (Id i = 0; i < n; ++i) {
       Id e = missing[i], slot = targets[i], victim = owners[slot];
@@ -140,7 +122,7 @@ class NativeHostPlanner {
     for (size_t r = 0; r < out.ids.size(); ++r)
       for (size_t c = 0; c < out.ids[r].size(); ++c) {
         Id e = out.ids[r][c];
-        if (!cpu_compute || e < 0 || out.mapping[e] >= 0) {
+        if (e < 0 || out.mapping[e] >= 0) {
           out.ids[r][c] = -1;
           out.weights[r][c] = 0;
         }
@@ -148,7 +130,6 @@ class NativeHostPlanner {
     return out;
   }
 
- public:
   // Predictions read the target layer's history; they are NOT observations.
   NativePlan plan_prefetch(const std::vector<std::vector<Id>>& ids,
                            const std::vector<std::vector<double>>& weights,
@@ -195,21 +176,17 @@ class NativeHostPlanner {
 
   std::vector<std::pair<Id, Id>> prepare(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                                        Id tokens, Id topk, int id_size, int map_size) {
-    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, -1, true);
-  }
-  std::vector<std::pair<Id, Id>> prepare_npu_demand(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
-                                                  Id tokens, Id topk, int id_size, int map_size) {
-    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, -1, false);
+    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, -1);
   }
   std::vector<std::pair<Id, Id>> prepare_prefetch(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                                        Id tokens, Id topk, int id_size, int map_size, Id cap) {
     if (cap < 1) throw std::invalid_argument("Prefetch cap must be positive");
-    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, cap, false);
+    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, cap);
   }
 
  private:
   std::vector<std::pair<Id, Id>> prepare_impl(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
-                                       Id tokens, Id topk, int id_size, int map_size, Id prefetch_cap, bool cpu_compute) {
+                                       Id tokens, Id topk, int id_size, int map_size, Id prefetch_cap) {
     if (!ids || !weights || !mapping || tokens < 1 || topk < 1 ||
         (id_size != 4 && id_size != 8) || (map_size != 4 && map_size != 8))
       throw std::invalid_argument("Invalid native pinned route buffers");
@@ -230,9 +207,9 @@ class NativeHostPlanner {
       scores[r][c] = read_scalar<float>(reinterpret_cast<void*>(weights + (r * topk + c) * sizeof(float)));
     }
     auto out = prefetch_cap >= 0 ? plan_prefetch(rows, scores, std::move(map), prefetch_cap)
-                                : plan_demand(std::move(rows), std::move(scores), std::move(map), cpu_compute);
+                                : plan(std::move(rows), std::move(scores), std::move(map));
     for (Id e = 0; e < experts_; ++e) write(mapping, e, map_size, out.mapping[e]);
-    if (cpu_compute) for (Id r = 0; r < tokens; ++r) for (Id c = 0; c < topk; ++c) {
+    if (prefetch_cap < 0) for (Id r = 0; r < tokens; ++r) for (Id c = 0; c < topk; ++c) {
       write(ids, r * topk + c, id_size, out.ids[r][c]);
       float w = out.weights[r][c];
       std::memcpy(reinterpret_cast<void*>(weights + (r * topk + c) * sizeof(float)), &w, sizeof(float));
@@ -355,19 +332,6 @@ class NativeCpuDispatcher {
               if (record_event_(reinterpret_cast<void*>(c.weight_ready), 1, 0,
                                 reinterpret_cast<void*>(weight_stream_)))
                 throw std::runtime_error("Native prefetch-ready record failed");
-            } else {
-              queue_weight(i, std::move(loads), 0);
-            }
-            continue;
-          }
-          if (!c.cpu) {
-            auto loads = c.planner->prepare_npu_demand(
-                c.ids, c.weights, c.mapping, c.tokens, c.topk, c.id_size, c.map_size);
-            demand_calls_.fetch_add(1, std::memory_order_relaxed);
-            if (loads.empty()) {
-              if (record_event_(reinterpret_cast<void*>(c.weight_ready), 1, 0,
-                                reinterpret_cast<void*>(weight_stream_)))
-                throw std::runtime_error("Native weight-ready record failed");
             } else {
               queue_weight(i, std::move(loads), 0);
             }
@@ -502,21 +466,20 @@ class NativeCpuDispatcher {
 #if !defined(__x86_64__) && !defined(__aarch64__)
     throw std::runtime_error("Native NPU-to-CPU dispatch requires x86-64 or AArch64");
 #endif
-    if (!api.is_none()) {
-      api_ = static_cast<const KtDispatchApi*>(api.cast<py::capsule>().get_pointer());
-      if (!api_ || api_->version != 1 || !api_->submit || !api_->sync || !api_->begin || !api_->context || !api_->mark)
-        throw std::invalid_argument("kt-kernel native dispatch API mismatch");
-    }
+    if (api.is_none()) throw std::invalid_argument("CPU MoE requires the kt-kernel dispatch API");
+    api_ = static_cast<const KtDispatchApi*>(api.cast<py::capsule>().get_pointer());
+    if (!api_ || api_->version != 1 || !api_->submit || !api_->sync || !api_->begin || !api_->context || !api_->mark)
+      throw std::invalid_argument("kt-kernel native dispatch API mismatch");
     acl_lib_ = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
     if (!acl_lib_) throw std::runtime_error("Cannot load libascendcl.so");
     auto get = reinterpret_cast<int (*)(void**)>(dlsym(acl_lib_, "aclrtGetCurrentContext"));
     set_context_ = reinterpret_cast<int (*)(void*)>(dlsym(acl_lib_, "aclrtSetCurrentContext"));
     record_event_ = reinterpret_cast<int (*)(void*, uint64_t, uint32_t, void*)>(dlsym(acl_lib_, "aclrtValueWrite"));
-    if (!get || !set_context_ || !record_event_ || (api_ && !stream) || !weight_stream || get(&context_) || !context_)
+    if (!get || !set_context_ || !record_event_ || !stream || !weight_stream || get(&context_) || !context_)
       throw std::runtime_error("Native dispatcher requires an initialized ACL context and value-based external events");
-    if (api_) demand_transfer_phase(0);  // Allocate stable trace labels before monitoring starts.
+    demand_transfer_phase(0);  // Allocate stable trace labels before monitoring starts.
     poll_ = std::thread([this, poll_cpu] { poll(poll_cpu); });
-    if (api_) completion_ = std::thread([this, completion_cpu] { complete(completion_cpu); });
+    completion_ = std::thread([this, completion_cpu] { complete(completion_cpu); });
   }
   ~NativeCpuDispatcher() {
     try { close(); } catch (const std::exception& e) { fail(e); }
@@ -589,11 +552,8 @@ class NativeCpuDispatcher {
                uintptr_t ids, uintptr_t weights, uintptr_t mapping, uintptr_t ready, uintptr_t weight_ready,
                Id tokens, Id topk, Id layer, int id_size, int map_size,
                std::shared_ptr<NativeHostPlanner> planner, uintptr_t active_rows = 0) {
-    const bool with_cpu = cpu && task.first && task.second && ready;
-    const bool dma_only = !cpu && !task.first && !task.second && !ready;
-    if ((active_rows && (!with_cpu || active_rows % alignof(int32_t))) ||
+    if (!cpu || !task.first || !task.second || !ready || (active_rows && active_rows % alignof(int32_t)) ||
         !flag || flag % alignof(uint32_t) || !ids || !weights || !mapping || !weight_ready || !planner ||
-        (with_cpu ? !api_ : !dma_only || !native_dma_.load()) ||
         tokens < 1 || topk < 1 || (id_size != 4 && id_size != 8) || (map_size != 4 && map_size != 8))
       throw std::invalid_argument("Invalid native task registration");
     std::lock_guard<std::mutex> l(registration_);
@@ -606,14 +566,6 @@ class NativeCpuDispatcher {
     c->mapping = mapping; c->ready = ready; c->weight_ready = weight_ready; c->tokens = tokens; c->topk = topk; c->layer = layer;
     c->id_size = id_size; c->map_size = map_size; c->planner = std::move(planner);
     channels_[i] = std::move(c); count_.store(i + 1, std::memory_order_release); return i;
-  }
-  unsigned add_npu_demand(uintptr_t flag, uintptr_t ids, uintptr_t weights, uintptr_t mapping,
-                          uintptr_t ready, Id tokens, Id topk, Id layer, int id_size, int map_size,
-                          std::shared_ptr<NativeHostPlanner> planner) {
-    if (tokens < 1 || topk < 1 || !planner || tokens > planner->slots() / topk)
-      throw std::invalid_argument("NPU demand shape can exceed resident expert slots");
-    return add(flag, 0, {0, 0}, ids, weights, mapping, 0, ready, tokens, topk,
-               layer, id_size, map_size, std::move(planner));
   }
   unsigned add_prefetch(uintptr_t flag, uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                         uintptr_t ready, Id tokens, Id topk, Id layer, int id_size, int map_size,

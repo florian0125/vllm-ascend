@@ -21,6 +21,10 @@ class CPUExpertTask(Protocol):
     with shape ``[num_tokens, hidden_size]``.  The tensor may be on CPU or NPU.
     """
 
+    def wait_for_weights(self) -> None:
+        """Order NPU expert reads after DMA and mapping publication."""
+        ...
+
     def wait(self) -> torch.Tensor:
         """Wait for CPU computation and return its routed-expert output."""
         ...
@@ -43,13 +47,7 @@ class CPUExpertBackend(Protocol):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> CPUExpertTask:
-        """Submit the CPU-owned routes without blocking NPU execution.
-
-        ``topk_ids`` contains global logical expert ids for CPU routes and -1
-        for routes owned by NPU.  The backend must skip negative ids.  It owns
-        any D2H transfer and must apply each non-zero routing weight exactly
-        once before reducing expert outputs into token-major order.
-        """
+        """Submit all valid routes to the planner for DMA and CPU computation."""
         ...
 
 
@@ -116,17 +114,13 @@ class HybridExpertExecutor:
         # must not count newly uploaded experts as original cache hits.
         original_safe_ids = topk_ids.clamp(min=0, max=log2phy.numel() - 1).long()
         raw_hit_mask = valid & (log2phy[original_safe_ids] >= 0)
-        host_transfer = getattr(self.backend, "_host_transfer", None)
-        cpu_task = None
-        if host_transfer is not None:
-            # Full routes go to the CPU planner. It masks pinned compute inputs
-            # and publishes the new mapping only after DMA has landed.
-            cpu_task = self.backend.submit(
-                layer_idx=self.layer_idx, hidden_states=hidden_states,
-                topk_ids=topk_ids, topk_weights=topk_weights)
-            if before_weight_wait is not None:
-                before_weight_wait(cpu_task)
-            cpu_task.wait_for_weights()
+        # The planner receives all routes and publishes the mapping after DMA.
+        cpu_task = self.backend.submit(
+            layer_idx=self.layer_idx, hidden_states=hidden_states,
+            topk_ids=topk_ids, topk_weights=topk_weights)
+        if before_weight_wait is not None:
+            before_weight_wait(cpu_task)
+        cpu_task.wait_for_weights()
         valid_routes = (topk_ids >= 0) & (topk_ids < log2phy.numel()) & (topk_weights != 0)
         safe_ids = topk_ids.clamp(min=0, max=log2phy.numel() - 1).long()
         physical_ids = log2phy[safe_ids]
@@ -141,13 +135,6 @@ class HybridExpertExecutor:
             torch.full((), -1, dtype=topk_ids.dtype, device=topk_ids.device),
         )
 
-        if cpu_task is None:
-            cpu_task = self.backend.submit(
-                layer_idx=self.layer_idx,
-                hidden_states=hidden_states,
-                topk_ids=cpu_topk_ids,
-                topk_weights=cpu_topk_weights,
-            )
         collector = getattr(transfer_manager, "_stats", None)
         stats = None
         if collector is not None and getattr(collector, "collecting", False):

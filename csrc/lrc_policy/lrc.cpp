@@ -374,8 +374,6 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
            py::arg("lrc"), py::arg("scores"), py::arg("npu_fixed_cost") = 0,
            py::arg("cpu_extra_cost") = -1, py::keep_alive<1, 8>())
       .def("plan", &NativeHostPlanner::plan)
-      .def("plan_npu_demand", &NativeHostPlanner::plan_npu_demand)
-      .def("prepare_npu_demand", &NativeHostPlanner::prepare_npu_demand)
       .def("plan_prefetch", &NativeHostPlanner::plan_prefetch)
       .def("prepare_prefetch", &NativeHostPlanner::prepare_prefetch)
       .def("prepare", &NativeHostPlanner::prepare);
@@ -391,7 +389,6 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
            py::arg("ids"), py::arg("weights"), py::arg("mapping"), py::arg("ready"), py::arg("weight_ready"),
            py::arg("tokens"), py::arg("topk"), py::arg("layer"), py::arg("id_size"), py::arg("map_size"),
            py::arg("planner"), py::arg("active_rows") = 0)
-      .def("add_npu_demand", &NativeCpuDispatcher::add_npu_demand)
       .def("demand_stats", &NativeCpuDispatcher::demand_stats)
       .def("add_prefetch", &NativeCpuDispatcher::add_prefetch)
       .def("add_prefetch_after", &NativeCpuDispatcher::add_prefetch_after)

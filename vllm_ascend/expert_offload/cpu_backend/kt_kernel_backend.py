@@ -20,53 +20,10 @@ which is which.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-import os
-import platform
 import threading
-import time
 from typing import Any, Callable
 
 import torch
-
-
-def _eager_trace(event: str, **fields: Any) -> None:
-    path = os.environ.get("VLLM_ASCEND_CPU_MOE_TRACE")
-    if not path:
-        return
-    # Shared NFS writes can stall the runtime callback dispatcher. Keep
-    # diagnostics on the container's local temporary filesystem instead.
-    if os.path.abspath(path).startswith("/mnt/share/"):
-        path = f"/tmp/cpu_moe_trace_{os.getpid()}.jsonl"
-    # ts_ns is CLOCK_MONOTONIC: durations stay correct if the wall clock is
-    # stepped. wall_ns is CLOCK_REALTIME: it shares its epoch with the Ascend
-    # profiler, so the spans can be placed on that timeline.
-    record = {
-        "event": event,
-        "ts_ns": time.perf_counter_ns(),
-        "wall_ns": time.time_ns(),
-        "pid": os.getpid(),
-        "tid": threading.get_native_id(),
-    }
-    record.update(fields)
-    try:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, separators=(",", ":")) + "\n")
-    except OSError:
-        pass
-
-
-def _cpu_affinity() -> list[int] | None:
-    """CPUs the calling thread may run on, or None where the OS will not say."""
-    try:
-        return sorted(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        return None
-
-
-def _distinct_ids(ids: torch.Tensor) -> list[int]:
-    """Sorted distinct non-negative expert ids in a routed-id tensor."""
-    return sorted({int(x) for x in ids.reshape(-1) if int(x) >= 0})
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,56 +158,6 @@ def _current_stream(device: torch.device):
         f"got device={device}")
 
 
-class _KtKernelExpertTask:
-    """One in-flight call using kt-kernel's per-layer pinned buffers."""
-
-    host_mapped_result = True
-
-    def __init__(self, backend: "KtKernelCPUExpertBackend",
-                 hidden_states: torch.Tensor, stream_handle: int) -> None:
-        self._backend = backend
-        self._hidden_states = hidden_states
-        self._stream_handle = stream_handle
-        self.host_mapped_result = not (
-            platform.machine() == "aarch64"
-        )
-        self._result: torch.Tensor | None = None
-        self._error: BaseException | None = None
-        self._finished = False
-        self._created_ns = time.perf_counter_ns()
-        self._weight_wait_enqueued = False
-
-    def wait_for_weights(self):
-        context = getattr(self, "_host_context", None)
-        if context is None or self._weight_wait_enqueued:
-            return
-        context.wait_for_eager_weights(_current_stream(self._hidden_states.device))
-        self._weight_wait_enqueued = True
-
-    def wait(self) -> torch.Tensor:
-        if not self._finished:
-            sync_begin = time.perf_counter_ns()
-            _eager_trace("cpu_moe.sync_begin", layer=self._backend.config.layer_idx, task_created_ns=self._created_ns, wait_queue_ns=sync_begin - self._created_ns)
-            try:
-                self._backend._wrapper.drain_pinned_forward()
-                self._result = self._backend._wrapper.get_forward_output_buffers(
-                    self._hidden_states)[0]
-            except BaseException as exc:
-                self._error = exc
-                raise
-            finally:
-                sync_end = time.perf_counter_ns()
-                _eager_trace("cpu_moe.sync_end", layer=self._backend.config.layer_idx, sync_duration_ns=sync_end - sync_begin, total_task_ns=sync_end - self._created_ns)
-                self._finished = True
-                self._backend._task_finished(self)
-        if self._error is not None:
-            raise self._error
-        if self._result is None:
-            raise RuntimeError(
-                "kt-kernel task completed without an output tensor")
-        return self._result
-
-
 class _KtKernelGraphExpertTask:
     """Join polled CPU work at the weight and output consumers on the NPU stream."""
 
@@ -314,13 +221,6 @@ class _KtKernelGraphExpertTask:
         return self._result
 
 
-def _current_stream_handle(device: torch.device) -> int:
-    stream = _current_stream(device)
-    if device.type == "npu":
-        return int(stream.npu_stream)
-    return int(stream.cuda_stream)
-
-
 def _default_wrapper_factory(native_weights, **kwargs: Any) -> Any:
     from kt_kernel.utils.nz_mxfp4 import NZMoEWrapper
 
@@ -330,13 +230,8 @@ def _default_wrapper_factory(native_weights, **kwargs: Any) -> Any:
 class KtKernelCPUExpertBackend:
     """Adapt the kt-kernel shared NZ wrapper to vLLM-Ascend.
 
-    The CPU/NPU split is derived from the current ``log2phy`` on every step.
-    The executor normally marks NPU-owned routes with ``-1``; graph transfer
-    instead masks the pinned routes on CPU after updating the host map.
-    kt-kernel's ``should_skip_expert`` skips negative ids unconditionally.
-    Passing a construction-time resident mask as well would add a second,
-    frozen source of truth that can drift from ``log2phy`` -- and when it
-    does, both sides skip the route and the expert vanishes silently.
+    The host planner masks CPU routes in pinned storage and publishes the
+    updated slot mapping for the NPU expert operator after DMA completes.
     """
 
     def __init__(
@@ -345,13 +240,9 @@ class KtKernelCPUExpertBackend:
         *,
         wrapper_factory: Callable[..., Any] = _default_wrapper_factory,
         native_weights=None,
-        stream_handle_provider: Callable[[torch.device], int] =
-        _current_stream_handle,
     ) -> None:
         self.config = config
-        self._stream_handle_provider = stream_handle_provider
-        self._in_flight: (_KtKernelExpertTask
-                          | _KtKernelGraphExpertTask | None) = None
+        self._in_flight: _KtKernelGraphExpertTask | None = None
         self._graph_methods_checked = False
         self._graph_tasks: list[_KtKernelGraphExpertTask] = []
         # Set by ``_submit_graph`` at capture and read by the join half, which
@@ -376,15 +267,6 @@ class KtKernelCPUExpertBackend:
                         if config.numa_nodes is not None else None),
             compute_cpus=config.compute_cpus,
         )
-        required_methods = ("load_weights", "submit_forward", "sync_forward")
-        missing_methods = [
-            name for name in required_methods
-            if not callable(getattr(self._wrapper, name, None))
-        ]
-        if missing_methods:
-            raise TypeError(
-                "kt-kernel wrapper is missing required methods: "
-                + ", ".join(missing_methods))
         # Shared NZ owners are indexed by logical expert ID.
         self._wrapper.load_weights(None)
         self._host_transfer = None
@@ -452,30 +334,13 @@ class KtKernelCPUExpertBackend:
                 "topk weights must use a floating-point dtype; "
                 f"got {topk_weights.dtype}")
 
+        if self._host_transfer is None:
+            raise RuntimeError("CPU MoE requires an initialized expert transfer planner")
         hidden_states = hidden_states.contiguous()
         if _graph_capture_active():
             return self._submit_graph(hidden_states, topk_ids, topk_weights)
 
-        if self._host_transfer is not None:
-            return self._submit_host_eager(hidden_states, topk_ids, topk_weights)
-        stream_handle = self._stream_handle_provider(hidden_states.device)
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            from kt_kernel import kt_kernel_ext
-            kt_kernel_ext.lifecycle_begin(layer_idx)
-        submit_begin = time.perf_counter_ns()
-        self._wrapper.submit_forward(hidden_states, topk_ids, topk_weights,
-                                     stream_handle)
-        submit_end = time.perf_counter_ns()
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            kt_kernel_ext.lifecycle_mark("submit_return")
-        try:
-            expert_ids = _distinct_ids(topk_ids.detach().cpu())
-        except Exception:
-            expert_ids = []
-        _eager_trace("cpu_moe.submit_end", layer=layer_idx, tokens=num_tokens, experts=expert_ids, submit_duration_ns=submit_end-submit_begin, cpu_affinity=_cpu_affinity(), stream_handle=stream_handle)
-        task = _KtKernelExpertTask(self, hidden_states, stream_handle)
-        self._in_flight = task
-        return task
+        return self._submit_host_eager(hidden_states, topk_ids, topk_weights)
 
     def _submit_host_eager(self, hidden_states, topk_ids, topk_weights):
         from .native_submission import EagerSubmission
@@ -523,7 +388,7 @@ class KtKernelCPUExpertBackend:
         if not output_ready.npu_event:
             raise RuntimeError("CPU completion requires value-based ExternalEvent support")
         submitted_event = None
-        context = self._host_transfer.context(hidden_states) if self._host_transfer is not None else None
+        context = self._host_transfer.context(hidden_states)
         input_published_event = torch.npu.Event()
         # 输入及路由就绪后记录事件，通信流等此事件才开始拷贝。
         # with 切换后续设备操作的入队流，本身不会新建 Python 线程。
@@ -533,8 +398,7 @@ class KtKernelCPUExpertBackend:
             # to the independent weight-ready boundary without waiting for CPU results.
             cpu_stream.wait_event(inputs_ready)
             output_ready.reset(cpu_stream)
-            if context is not None:
-                context.stage(cpu_stream)
+            context.stage(cpu_stream)
             # D2H：把 hidden states、专家 ID 和权重拷到 CPU 缓冲区。
             self._wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids,
                                                      topk_weights)
@@ -544,7 +408,7 @@ class KtKernelCPUExpertBackend:
             # neither the input producer nor submit worker waits for that DMA.
             result = poll_submission.record_submission(
                 self, hidden_states, cpu_stream, output_ready,
-                before_submit=context.prepare if context is not None else None)
+                before_submit=context.prepare)
             if result is None:
                 result = self._wrapper.get_forward_output_buffers(hidden_states)[0]
             # Join the captured submission branch for graph validity. CPU
@@ -621,7 +485,7 @@ class KtKernelCPUExpertBackend:
         self._graph_methods_checked = True
 
     def _task_finished(
-            self, task: "_KtKernelExpertTask | _KtKernelGraphExpertTask") -> None:
+            self, task: "_KtKernelGraphExpertTask") -> None:
         if self._in_flight is task:
             self._in_flight = None
 

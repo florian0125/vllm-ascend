@@ -162,18 +162,8 @@ class ExpertOffloadManager:
         self.offload_config = get_ascend_config().expert_offload_config
         cpu = self.offload_config.cpu_moe
         self._host_hybrid_enabled = cpu.enabled
-        self._native_npu_dma_enabled = self.offload_config.native_expert_dma and not cpu.enabled
         self._native_dma_worker = None
-        self._native_npu_transfers = {}
         self._host_weight_worker = None
-        if self._native_npu_dma_enabled:
-            from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-
-            parallel = vllm_config.parallel_config
-            if (parallel.world_size != 1 or parallel.data_parallel_size != 1
-                    or vllm_config.use_v2_model_runner
-                    or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)):
-                raise ValueError("native_expert_dma requires a single A5 device and the V1 model runner")
         # Honor the requested prefetch setting. Host demand admission joins
         # the target's prefetch event before reading residency or publishing
         # its input-ready flag; C++ LRC serializes shared policy accesses.
@@ -791,7 +781,7 @@ class ExpertOffloadManager:
             self.last_hit_experts = [[] for _ in range(num_moe_layers)]
             self.last_miss_experts = [[] for _ in range(num_moe_layers)]
             policy_type = (CppLRCExpertCachePolicy
-                           if self._host_hybrid_enabled or self._native_npu_dma_enabled
+                           if self._host_hybrid_enabled
                            else LRCExpertCachePolicy)
             self.cache_policy = policy_type(
                 num_layers=num_moe_layers,
@@ -4329,7 +4319,7 @@ class ExpertOffloadManager:
         if staged is None:
             return
         ready_to_load_event = None
-        if not (self._host_hybrid_enabled or self._native_npu_dma_enabled):
+        if not self._host_hybrid_enabled:
             ready_to_load_event = torch_npu.npu.Event()
             torch_npu.npu.current_stream().record_event(ready_to_load_event)
         self._dispatch_prefetch(staged, ready_to_load_event)
@@ -4360,7 +4350,7 @@ class ExpertOffloadManager:
 
         `staged` is the native site or legacy buffer tuple from _stage_predicted_topk.
         """
-        if self._host_hybrid_enabled or self._native_npu_dma_enabled:
+        if self._host_hybrid_enabled:
             staged.dispatch_prefetch(self)
             return
         (topk_ids_h, topk_weights_h, log2phy_h, log2phy_np, next_layer, next_idx, mc2_mask_h) = staged
@@ -4408,7 +4398,7 @@ class ExpertOffloadManager:
             predicted = self.predict_next_layer_experts_npu(layer_idx, hidden_states)
         if predicted is None:
             return None
-        if self._host_hybrid_enabled or self._native_npu_dma_enabled:
+        if self._host_hybrid_enabled:
             from .native_prefetch import stage_native_prefetch
             return stage_native_prefetch(self, next_idx, predicted, bool(_EXTRA_CTX.capturing))
         topk_weights, topk_ids = predicted

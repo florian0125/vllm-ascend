@@ -116,18 +116,6 @@ def apply_offloaded_experts(layer, hidden_states, topk_weights, topk_ids, router
         routed_scaling_factor=getattr(router, "routed_scaling_factor", 1.0),
         is_hash_routed=layer.tid2eid is not None,
     )
-    native_transfer = None
-    if (
-        mgr._native_npu_dma_enabled
-        and not mgr._skip_prefill
-        and layer.log2phy is not None
-        and num_tokens * topk_ids.size(-1) <= mgr.num_device_experts_for_layer(layer.offload_layer_idx)
-        and num_tokens <= mgr.offload_threshold
-    ):
-        from vllm_ascend.expert_offload.native_prefetch import get_native_npu_transfer
-
-        native_transfer = get_native_npu_transfer(mgr, layer)
-        native_transfer.wait_for_prefetch()
     counters = getattr(mgr, "_benchmark_route_counters", None)
     counter_sample = None
     counter_layer = None
@@ -142,10 +130,6 @@ def apply_offloaded_experts(layer, hidden_states, topk_weights, topk_ids, router
     if cpu_moe_enabled and not layer.enable_multi_card:
         from vllm_ascend.expert_offload.hybrid_executor import begin_hybrid_routes
 
-        # CPU hybrid execution deliberately bypasses the demand-paging
-        # planner below. Residency/LRC observation therefore belongs to the
-        # future shared ResidencyState commit point; do not pretend that the
-        # device-prefetch mirror updates the host policy here.
         # Phase A joins this layer's pending prefetch and preprocesses routes.
         # Phase B submits CPU work, prepares next-layer prediction, then
         # joins demand weights. Native FIFO keeps demand DMA ahead of prefetch.
@@ -181,15 +165,6 @@ def apply_offloaded_experts(layer, hidden_states, topk_weights, topk_ids, router
     if hybrid_plan is not None:
         topk_ids = hybrid_plan.npu_topk_ids
         topk_weights = hybrid_plan.npu_topk_weights
-        prefill_regime = False
-    elif native_transfer is not None:
-        site = native_transfer.submit(topk_weights, topk_ids)
-        if mgr.offload_config.expert_prefetch_enabled:
-            from vllm_ascend.expert_offload.native_prefetch import prefetch_after_demand
-
-            prefetch_after_demand(mgr, layer, hidden_states, site)
-            prefetch_started_early = True
-        site.ready.wait()
         prefill_regime = False
     elif layer.enable_multi_card:
         mgr.update_weights_multi_card(

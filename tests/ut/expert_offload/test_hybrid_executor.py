@@ -7,6 +7,9 @@ class _CompletedTask:
     def __init__(self, output: torch.Tensor) -> None:
         self.output = output
 
+    def wait_for_weights(self):
+        pass
+
     def wait(self) -> torch.Tensor:
         return self.output
 
@@ -51,12 +54,11 @@ def test_prepare_splits_cpu_and_npu_routes_by_log2phy():
         torch.tensor([[0.0, 0.3, 0.0], [0.0, 0.3, 0.1]]),
     )
     torch.testing.assert_close(
-        backend.call["topk_weights"],
-        torch.tensor([[0.0, 0.3, 0.0], [0.0, 0.3, 0.1]]),
+        backend.call["topk_weights"], topk_weights,
     )
     assert backend.call["layer_idx"] == 4
     assert backend.call["hidden_states"] is hidden_states
-    torch.testing.assert_close(backend.call["topk_ids"], torch.tensor([[-1, 2, -1], [-1, 1, 2]]))
+    torch.testing.assert_close(backend.call["topk_ids"], topk_ids)
 
 
 def test_finish_adds_token_major_cpu_output():

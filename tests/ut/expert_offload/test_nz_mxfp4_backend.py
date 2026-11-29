@@ -24,18 +24,15 @@ def test_nz_owner_is_forwarded_without_copy(monkeypatch):
         def load_weights(self, mapping):
             assert mapping is None
 
-        def submit_forward(self, *args):
-            pass
-
-        def sync_forward(self, *args):
-            pass
-
     def factory(**kwargs):
         calls.append(kwargs)
         return Wrapper()
 
     config = KtKernelBackendConfig(0, 3, 3, 256, 256)
-    KtKernelCPUExpertBackend(config, native_weights=owner, wrapper_factory=factory)
+    backend = KtKernelCPUExpertBackend(config, native_weights=owner, wrapper_factory=factory)
+    with pytest.raises(RuntimeError, match="transfer planner"):
+        backend.submit(layer_idx=0, hidden_states=torch.zeros(1, 256),
+                       topk_ids=torch.tensor([[0, 1, 2]]), topk_weights=torch.ones(1, 3))
     assert calls[0]["native_weights"] is owner
 
 

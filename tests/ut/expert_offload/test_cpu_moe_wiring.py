@@ -61,6 +61,15 @@ def test_cpu_moe_accepts_default_fate(offload_config_class, prefetch_enabled):
     assert config.expert_predictor == "fate"
 
 
+def test_only_cpu_moe_configuration_selects_hybrid(offload_config_class):
+    ordinary = {"expert_offload": True}
+    assert not offload_config_class(ordinary).cpu_moe.enabled
+    assert offload_config_class({**ordinary, "cpu_moe": {}}).cpu_moe.enabled
+    assert not offload_config_class({**ordinary, "cpu_moe": {"enabled": False}}).cpu_moe.enabled
+    with pytest.raises(ValueError, match="native_expert_dma"):
+        offload_config_class({**ordinary, "native_expert_dma": True})
+
+
 def test_cpu_config_disabled_by_default(cpu_config_class):
     cfg = cpu_config_class()
     assert not cfg.enabled

@@ -4,12 +4,8 @@ Each capture site owns its input, mapping, sequence and completion event.
 Only actual demand routes update LRC; speculative work reads target history.
 """
 
-import os
-
 import torch
 import torch_npu
-
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 _MAX_SITES = 64
 
@@ -142,85 +138,7 @@ class NativeRouteSite:
             manager._prefetch_layer_npu_event[self.transfer.layer_idx] = self.ready
 
 
-class NativeNpuTransfer:
-    """A layer's planner, used for both demand and predictions without CPU FFN."""
-
-    def __init__(self, manager, layer, layer_idx, worker):
-        from _vllm_ascend_lrc import NativeHostPlanner
-
-        manager._prepare_expert_h2d_layer(layer, layer_idx)
-        plan = manager._prepared_expert_h2d.get(layer_idx)
-        if plan is None or not plan.fields:
-            raise ValueError(f"native_expert_dma requires prepared weights and scales for layer {layer_idx}")
-        self.layer = layer
-        self.layer_idx = layer_idx
-        self.worker = worker
-        self.native_dma_cpu = worker.dma_cpu
-        self.native_planner = NativeHostPlanner(
-            plan.num_experts, plan.num_slots, layer_idx, 0, 1, 0,
-            getattr(manager.cache_policy, "_native", None), [0.0] * plan.num_experts)
-        self.demand = NativeRouteState(self)
-        if manager.offload_config.expert_prefetch_enabled:
-            self.native_prefetch = NativeRouteState(self)
-
-    def wait_for_prefetch(self):
-        manager = self.worker.manager
-        with manager._prefetch_state_lock:
-            pending = manager._prefetch_layer_npu_event.pop(self.layer_idx, None)
-        if pending is not None:
-            pending.wait()
-
-    def submit(self, topk_weights, topk_ids):
-        manager = self.worker.manager
-        site = self.demand.stage((topk_weights, topk_ids), bool(_EXTRA_CTX.capturing))
-        dispatcher = manager._native_dma_worker
-        if site.native_channel is None:
-            site.native_channel = dispatcher.register_npu_demand(site)
-        site.publish()
-        return site
-
-
-def start_native_npu_dma(manager):
-    from types import SimpleNamespace
-
-    from .cpu_backend.native_submission import NativePollWorker
-
-    if manager._native_dma_worker is not None:
-        return manager._native_npu_dma
-    device = torch.npu.current_device()
-    allowed = sorted(os.sched_getaffinity(0))
-    dma_cpu = manager.offload_config.cpu_moe.native_dispatch_dma_cpu
-    if dma_cpu is None:
-        dma_cpu = allowed[-1]
-    poll_cpu = next((cpu for cpu in allowed if cpu != dma_cpu), allowed[0])
-    if "KT_MOE_POLL_CPU" in os.environ:
-        poll_cpu = int(os.environ["KT_MOE_POLL_CPU"])
-    if poll_cpu not in allowed:
-        raise ValueError("Native expert poll CPU is outside the process CPU affinity")
-    if poll_cpu == dma_cpu:
-        raise ValueError("Native expert DMA requires distinct poll and DMA CPUs")
-    stream = torch_npu.npu.SyncLaunchStream(device=device)
-    manager._native_dma_worker = NativePollWorker(device, poll_cpu, completion_cpu=-1, cpu_compute=False)
-    manager._native_npu_dma = SimpleNamespace(manager=manager, stream=stream, dma_cpu=dma_cpu)
-    return manager._native_npu_dma
-
-
-def get_native_npu_transfer(manager, layer):
-    layer_idx = layer.offload_layer_idx
-    transfer = manager._native_npu_transfers.get(layer_idx)
-    if transfer is None:
-        from vllm_ascend.quantization.quant_type import QuantType
-
-        if layer.quant_type != QuantType.W4A8MXFP:
-            raise ValueError("native_expert_dma currently supports W4A8MXFP MoE layers")
-        transfer = NativeNpuTransfer(manager, layer, layer_idx, start_native_npu_dma(manager))
-        manager._native_npu_transfers[layer_idx] = transfer
-    return transfer
-
-
-def native_prefetch_state(manager, layer):
-    if manager._native_npu_dma_enabled:
-        return getattr(get_native_npu_transfer(manager, layer), "native_prefetch", None)
+def native_prefetch_state(layer):
     executor = getattr(layer, "_hybrid_expert_executor", None)
     transfer = getattr(getattr(executor, "backend", None), "_host_transfer", None)
     return getattr(transfer, "native_prefetch", None)
@@ -228,7 +146,7 @@ def native_prefetch_state(manager, layer):
 
 def stage_native_prefetch(manager, next_idx, predicted, capturing):
     layer = manager.moe_layers[next_idx]
-    state = native_prefetch_state(manager, layer)
+    state = native_prefetch_state(layer)
     if state is None:
         return None
     context = getattr(manager, "_prefetch_demand_context", None)
