@@ -22,6 +22,8 @@ forward-context probe used by prefill_split_apply is stubbed out.
 """
 
 import types
+from contextlib import nullcontext
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -49,6 +51,46 @@ def _stub_forward_context(monkeypatch):
 NTOTAL = 256
 NSLOTS = 32
 HIDDEN = 4
+
+
+@pytest.mark.parametrize("first_load_async", [False, True])
+def test_evicted_resident_is_loaded_when_same_layer_reuses_pool(monkeypatch, first_load_async):
+    from vllm_ascend.expert_offload import expert_offload_manager as offload
+
+    manager = offload.ExpertOffloadManager.__new__(offload.ExpertOffloadManager)
+    manager.num_total_experts = 2
+    manager.num_device_layers = 1
+    manager.offload_config = types.SimpleNamespace(prefill_split_gmm=True, prefill_delta_load=True)
+    manager._prefill_initialized = True
+    manager._skip_prefill = manager._debug = False
+    assert not manager._prefill_pipe_active()
+    manager._prefill_w13 = [torch.zeros(2)]
+    manager._prefill_pool_owner = [-1]
+    manager._prefill_residency_host = {0: torch.tensor([0, -1])}
+    manager._prefill_slot_load_done = {}
+    manager._prefill_slot_load_target = {}
+    manager.load_stream = MagicMock()
+    manager._refresh_prefill_fp32_scale = MagicMock()
+    manager._synchronize_h2d = MagicMock()
+    manager._get_h2d_transport = MagicMock()
+    build = MagicMock(return_value=[])
+    manager._build_prefill_h2d_tasks = build
+    npu = MagicMock()
+    npu.stream.side_effect = lambda stream: nullcontext()
+    monkeypatch.setattr(offload.torch_npu, "npu", npu)
+    monkeypatch.setattr(offload, "_EXTRA_CTX", types.SimpleNamespace(moe_comm_type=None))
+
+    if first_load_async:
+        manager.num_device_layers = 2
+        assert manager._prefill_pipe_active()
+        manager._prefill_kick_load(0)
+    else:
+        manager._prefill_load_layer(0, torch.tensor([0, -1]))
+    build.assert_called_once_with(0, 0, 1, 1)
+    build.reset_mock()
+    manager._prefill_load_layer(0, torch.tensor([-1, 0]))
+    build.assert_called_once_with(0, 0, 0, 0)
+    manager.load_stream.wait_stream.assert_called_with(npu.current_stream())
 
 
 def make_inputs(n_rows, resident_slots, seed):

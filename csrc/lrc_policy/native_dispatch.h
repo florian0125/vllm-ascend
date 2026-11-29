@@ -247,6 +247,8 @@ class NativeCpuDispatcher {
     uint32_t* flag; uint32_t seen = 0;
     bool prefetch = false; Id prefetch_cap = 0;
     Id dependency = -1;
+    const uint32_t* demand_generation = nullptr;
+    const int32_t* active_rows = nullptr;
     uintptr_t cpu, entry, args, ids, weights, mapping, ready, weight_ready;
     Id tokens, topk, layer; int id_size, map_size;
     std::shared_ptr<NativeHostPlanner> planner;
@@ -334,11 +336,15 @@ class NativeCpuDispatcher {
           uint32_t generation = __atomic_load_n(c.flag, __ATOMIC_ACQUIRE);
           if (generation == c.seen) continue;
           if (generation != uint32_t(c.seen + 1)) throw std::runtime_error("NPU input sequence skipped");
-          // Both captured channels advance once per replay. A flag may become
-          // visible between the demand and prefetch scans, so priority alone
-          // does not enforce FIFO. Admit this generation's demand first.
-          if (c.prefetch && c.dependency >= 0 &&
-              channels_[c.dependency]->seen != generation) continue;
+          // Captured pairs advance together. Optional predictions can skip
+          // demands and publish their actual prerequisite before their flag.
+          if (c.prefetch && c.dependency >= 0) {
+            const uint32_t admitted = channels_[c.dependency]->seen;
+            if (c.demand_generation) {
+              const uint32_t expected = __atomic_load_n(c.demand_generation, __ATOMIC_ACQUIRE);
+              if (int32_t(admitted - expected) < 0) continue;
+            } else if (admitted != generation) continue;
+          }
           c.seen = generation;
           if (c.prefetch) {
             auto loads = c.planner->prepare_prefetch(c.ids, c.weights, c.mapping,
@@ -370,7 +376,10 @@ class NativeCpuDispatcher {
           // The historical callback_enter marker now means native input observed.
           // Begin before admission so the full CPU startup path is measurable.
           uint64_t task = api_->begin(c.layer);
-          auto loads = c.planner->prepare(c.ids, c.weights, c.mapping, c.tokens, c.topk, c.id_size, c.map_size);
+          const Id rows = c.active_rows ? *c.active_rows : c.tokens;
+          if (rows < 0 || rows > c.tokens) throw std::runtime_error("Invalid eager CPU MoE batch size");
+          std::vector<std::pair<Id, Id>> loads;
+          if (rows) loads = c.planner->prepare(c.ids, c.weights, c.mapping, rows, c.topk, c.id_size, c.map_size);
           demand_calls_.fetch_add(1, std::memory_order_relaxed);
           if (task) api_->mark(demand_transfer_phase(loads.size()));
           api_->mark("admission_end");
@@ -579,10 +588,11 @@ class NativeCpuDispatcher {
   unsigned add(uintptr_t flag, uintptr_t cpu, std::pair<uintptr_t, uintptr_t> task,
                uintptr_t ids, uintptr_t weights, uintptr_t mapping, uintptr_t ready, uintptr_t weight_ready,
                Id tokens, Id topk, Id layer, int id_size, int map_size,
-               std::shared_ptr<NativeHostPlanner> planner) {
+               std::shared_ptr<NativeHostPlanner> planner, uintptr_t active_rows = 0) {
     const bool with_cpu = cpu && task.first && task.second && ready;
     const bool dma_only = !cpu && !task.first && !task.second && !ready;
-    if (!flag || flag % alignof(uint32_t) || !ids || !weights || !mapping || !weight_ready || !planner ||
+    if ((active_rows && (!with_cpu || active_rows % alignof(int32_t))) ||
+        !flag || flag % alignof(uint32_t) || !ids || !weights || !mapping || !weight_ready || !planner ||
         (with_cpu ? !api_ : !dma_only || !native_dma_.load()) ||
         tokens < 1 || topk < 1 || (id_size != 4 && id_size != 8) || (map_size != 4 && map_size != 8))
       throw std::invalid_argument("Invalid native task registration");
@@ -592,6 +602,7 @@ class NativeCpuDispatcher {
     auto c = std::make_unique<Channel>();
     c->flag = reinterpret_cast<uint32_t*>(flag); c->seen = __atomic_load_n(c->flag, __ATOMIC_ACQUIRE);
     c->cpu = cpu; c->entry = task.first; c->args = task.second; c->ids = ids; c->weights = weights;
+    c->active_rows = reinterpret_cast<const int32_t*>(active_rows);
     c->mapping = mapping; c->ready = ready; c->weight_ready = weight_ready; c->tokens = tokens; c->topk = topk; c->layer = layer;
     c->id_size = id_size; c->map_size = map_size; c->planner = std::move(planner);
     channels_[i] = std::move(c); count_.store(i + 1, std::memory_order_release); return i;
@@ -613,6 +624,14 @@ class NativeCpuDispatcher {
   unsigned add_prefetch_after(uintptr_t flag, uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                         uintptr_t ready, Id tokens, Id topk, Id layer, int id_size, int map_size,
                         Id cap, std::shared_ptr<NativeHostPlanner> planner, Id dependency) {
+    return add_prefetch_for_generation(flag, ids, weights, mapping, ready, tokens, topk, layer,
+                                       id_size, map_size, cap, std::move(planner), dependency, 0);
+  }
+  unsigned add_prefetch_for_generation(uintptr_t flag, uintptr_t ids, uintptr_t weights, uintptr_t mapping,
+                        uintptr_t ready, Id tokens, Id topk, Id layer, int id_size, int map_size,
+                        Id cap, std::shared_ptr<NativeHostPlanner> planner, Id dependency, uintptr_t generation) {
+    if (generation && (dependency < 0 || generation % alignof(uint32_t)))
+      throw std::invalid_argument("Invalid demand generation pointer");
     if (!flag || flag % alignof(uint32_t) || !ids || !weights || !mapping || !ready || !planner ||
         tokens < 1 || topk < 1 || cap < 1 || (id_size != 4 && id_size != 8) || (map_size != 4 && map_size != 8))
       throw std::invalid_argument("Invalid native prefetch registration");
@@ -625,6 +644,7 @@ class NativeCpuDispatcher {
         (dependency >= 0 && channels_[dependency]->prefetch))
       throw std::invalid_argument("Prefetch dependency must name an existing demand channel");
     c->dependency = dependency;
+    c->demand_generation = reinterpret_cast<const uint32_t*>(generation);
     c->prefetch = true; c->prefetch_cap = cap; c->ids = ids; c->weights = weights; c->mapping = mapping;
     c->weight_ready = ready; c->tokens = tokens; c->topk = topk; c->layer = layer;
     c->id_size = id_size; c->map_size = map_size; c->planner = std::move(planner);

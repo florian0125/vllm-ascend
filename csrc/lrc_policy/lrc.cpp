@@ -387,11 +387,15 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
       .def("dma_stats", &NativeCpuDispatcher::dma_stats)
       .def("set_dma_capture", &NativeCpuDispatcher::set_dma_capture, py::call_guard<py::gil_scoped_release>())
       .def("dma_timings", &NativeCpuDispatcher::dma_timings)
-      .def("add", &NativeCpuDispatcher::add)
+      .def("add", &NativeCpuDispatcher::add, py::arg("flag"), py::arg("cpu"), py::arg("task"),
+           py::arg("ids"), py::arg("weights"), py::arg("mapping"), py::arg("ready"), py::arg("weight_ready"),
+           py::arg("tokens"), py::arg("topk"), py::arg("layer"), py::arg("id_size"), py::arg("map_size"),
+           py::arg("planner"), py::arg("active_rows") = 0)
       .def("add_npu_demand", &NativeCpuDispatcher::add_npu_demand)
       .def("demand_stats", &NativeCpuDispatcher::demand_stats)
       .def("add_prefetch", &NativeCpuDispatcher::add_prefetch)
       .def("add_prefetch_after", &NativeCpuDispatcher::add_prefetch_after)
+      .def("add_prefetch_for_generation", &NativeCpuDispatcher::add_prefetch_for_generation)
       .def("prefetch_stats", &NativeCpuDispatcher::prefetch_stats)
       .def("next_weight", &NativeCpuDispatcher::next_weight, py::call_guard<py::gil_scoped_release>())
       .def("next_weight_details", &NativeCpuDispatcher::next_weight_details, py::call_guard<py::gil_scoped_release>())

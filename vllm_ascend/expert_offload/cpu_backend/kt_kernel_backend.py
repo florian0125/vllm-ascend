@@ -3,8 +3,9 @@
 This adapter reuses ktransformers' pinned buffers, CPUInfer worker pool, and
 shared NZ MoE implementation.  Two execution modes are supported:
 
-* **eager** -- submit stages inputs and queues CPU work; wait drains the
-  worker pool and returns the pinned host output for mapped combine.
+* **eager** -- the compute stream stages the active rows and publishes a
+  sequence to a reusable native channel. CPU and DMA completion are joined
+  on-device at their respective consumers.
 * **graph** -- a shared communication stream waits for inputs, records D2H,
   and notifies a CPU worker through an ordered D2H sequence flag. An independent
   completion thread waits for CPU computation and records an ExternalEvent.
@@ -251,12 +252,7 @@ class _KtKernelExpertTask:
 
 
 class _KtKernelGraphExpertTask:
-    """A graph task with polled input readiness on a separate stream.
-
-    Input readiness forks the CPU branch from the compute stream. The input
-    poller submits CPU work; wait joins CPU result readiness
-    readiness back into the compute stream before the routed results merge.
-    """
+    """Join polled CPU work at the weight and output consumers on the NPU stream."""
 
     host_mapped_result = True
 
@@ -293,7 +289,7 @@ class _KtKernelGraphExpertTask:
             return
         context.transfer.worker.raise_if_failed()
         self.join_input_stream()
-        self._stream.wait_event(context.ready)
+        context.ready.wait(self._stream)
         self._weight_wait_enqueued = True
 
     def wait(self) -> torch.Tensor:
@@ -303,7 +299,7 @@ class _KtKernelGraphExpertTask:
                 # A graph device dependency, not a host-side synchronize.
                 # CPU result writes must finish before mapped-host reads.
                 # 不是让当前 Python 线程同步等待计算。
-                self._stream.wait_event(self._output_ready)
+                self._output_ready.wait(self._stream)
             except BaseException as exc:
                 self._error = exc
                 raise
@@ -360,7 +356,6 @@ class KtKernelCPUExpertBackend:
         self._graph_tasks: list[_KtKernelGraphExpertTask] = []
         # Set by ``_submit_graph`` at capture and read by the join half, which
         # has no task object of its own to carry the timestamp.
-        self._graph_task_created_ns: int | None = None
 
         if native_weights is None:
             raise RuntimeError("NZ CPU must borrow finalized DMA source owners")
@@ -393,6 +388,7 @@ class KtKernelCPUExpertBackend:
         # Shared NZ owners are indexed by logical expert ID.
         self._wrapper.load_weights(None)
         self._host_transfer = None
+        self._eager_submission = None
         from . import poll_submission
 
         poll_submission.prepare(self)
@@ -482,20 +478,16 @@ class KtKernelCPUExpertBackend:
         return task
 
     def _submit_host_eager(self, hidden_states, topk_ids, topk_weights):
-        self._require_graph_methods()
-        self._pin_graph_batch_size(hidden_states)
+        from .native_submission import EagerSubmission
+        from .poll_submission import _WORKER
+
         stream = _current_stream(hidden_states.device)
-        context = self._host_transfer.context(hidden_states, eager=True)
-        context.stage(stream)
-        self._wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids, topk_weights)
-        # Eager alone may synchronize the input stream; captured/replayed work
-        # must use sequence polling instead.
-        stream.synchronize()
-        context.prepare()
-        handle = int(stream.npu_stream)
-        self._launch_pinned_forward((hidden_states, handle))
-        task = _KtKernelExpertTask(self, hidden_states, handle)
-        task._host_context = context
+        if self._eager_submission is None:
+            self._eager_submission = EagerSubmission(_WORKER, self, hidden_states, stream)
+        site = self._eager_submission
+        result = site.publish(stream, hidden_states, topk_ids, topk_weights)
+        task = _KtKernelGraphExpertTask(self, hidden_states, stream, site.output_ready, result, None)
+        task._host_context = site
         self._in_flight = task
         return task
 
@@ -565,67 +557,9 @@ class KtKernelCPUExpertBackend:
             submitted_event=submitted_event,
             input_published_event=input_published_event)
         task._host_context = context
-        self._graph_task_created_ns = time.perf_counter_ns()
         self._in_flight = task
         self._graph_tasks.append(task)
         return task
-
-    def _launch_pinned_forward(self, args: tuple[torch.Tensor, int]) -> int:
-        """Submit half: enqueue this layer's CPU MoE and return at once.
-
-        Invoked once per graph replay by the completion/submission worker,
-        after the input poller has planned routes and queued its request.
-        The stream has already reached input readiness, so the D2H copies recorded
-        by ``copy_inputs_to_cpu_buffers`` have landed and no device wait is
-        needed here -- and none is legal either, since a ``synchronize`` on
-        this stream would target a captured one (ERR 107027 / 107030).
-
-        Deliberately does not wait.  Blocking here would put the CPU MoE back
-        on the critical path of the graph, which is the serial behaviour this
-        split exists to remove.
-        """
-        hidden_states, stream_handle = args
-        trace_task_id = 0
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            from kt_kernel import kt_kernel_ext
-            trace_task_id = kt_kernel_ext.lifecycle_begin(self.config.layer_idx)
-        submit_begin = time.perf_counter_ns()
-        callback_begin_wall_ns = time.time_ns()
-        # Python -> C++ CPUInfer.submit -> MoE 入口 -> TaskQueue.enqueue。
-        # 队列后台线程执行 forward，再调度 CPU 计算线程池。
-        self._wrapper.forward_on_pinned_buffers(
-            hidden_states, stream_handle, stream_already_subscribed=True)
-        submit_end = time.perf_counter_ns()
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            kt_kernel_ext.lifecycle_mark("submit_return")
-        if os.environ.get("VLLM_ASCEND_CPU_MOE_TRACE"):
-            try:
-                expert_ids = self._pinned_expert_ids(hidden_states)
-            except Exception:
-                expert_ids = []
-            metadata_end = time.perf_counter_ns()
-            _eager_trace("cpu_moe.submit_end", layer=self.config.layer_idx, tokens=int(hidden_states.view(-1, hidden_states.shape[-1]).shape[0]), experts=expert_ids, submit_duration_ns=submit_end-submit_begin, callback_begin_ns=submit_begin, callback_begin_wall_ns=callback_begin_wall_ns, submit_end_ns=submit_end, metadata_end_ns=metadata_end, metadata_duration_ns=metadata_end-submit_end, cpu_affinity=_cpu_affinity(), stream_handle=stream_handle)
-
-        return trace_task_id
-
-    def _pinned_expert_ids(self, hidden_states: torch.Tensor) -> list[int]:
-        """Distinct CPU expert ids this layer routed to, read on the host.
-
-        Graph mode has no Python frame holding ``topk_ids``: the ids reach the
-        CPU only through the D2H that ``copy_inputs_to_cpu_buffers`` records
-        into kt-kernel's pinned buffers, and that op re-runs on every replay
-        rather than at capture.  By the time the submit callback fires the copy
-        has landed, so the ids can be read straight out of the buffer -- and
-        reading beats copying them down again, which a capture would reject
-        anyway.
-        """
-        from kt_kernel.experts_base import KExpertsCPUBuffer
-
-        flat = hidden_states.view(-1, hidden_states.shape[-1])
-        _, immediate_ids_cpu, _, _, _, _, _ = KExpertsCPUBuffer.get_buffer(
-            flat, self.config.top_k)
-        slot = self.config.layer_idx % KExpertsCPUBuffer.buffer_depth
-        return _distinct_ids(immediate_ids_cpu[slot])
 
     def _pinned_route_buffers(self, hidden_states: torch.Tensor):
         """Mutable routing buffers filled by this replay's input D2H."""
@@ -636,26 +570,6 @@ class KtKernelCPUExpertBackend:
             flat, self.config.top_k)
         slot = self.config.layer_idx % KExpertsCPUBuffer.buffer_depth
         return ids[slot], weights[slot]
-
-    def _drain_pinned_forward(self, _user_data: None) -> None:
-        """Join half: block until this layer's CPU MoE has finished.
-
-        This is where the graph finally waits on the CPU, so the stream
-        carrying the captured H2D of ``output_cpu`` is ordered behind a
-        finished buffer rather than a half-written one.
-        """
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            from kt_kernel import kt_kernel_ext
-            kt_kernel_ext.lifecycle_mark("drain_enter")
-        sync_begin = time.perf_counter_ns()
-        self._wrapper.drain_pinned_forward()
-        sync_end = time.perf_counter_ns()
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            kt_kernel_ext.lifecycle_mark("drain_return")
-        created = self._graph_task_created_ns
-        _eager_trace("cpu_moe.sync_end", layer=self.config.layer_idx, sync_duration_ns=sync_end-sync_begin, total_task_ns=sync_end-created if created is not None else None)
-        if os.environ.get("KT_MOE_LIFECYCLE_TRACE"):
-            kt_kernel_ext.lifecycle_mark("callback_exit")
 
     def _pin_graph_batch_size(self, hidden_states: torch.Tensor) -> None:
         """Register this batch size so its pinned buffers are never freed.

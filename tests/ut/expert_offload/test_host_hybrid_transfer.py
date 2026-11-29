@@ -178,6 +178,9 @@ def test_graph_capture_defers_planning_and_keeps_weight_output_waits_separate(mo
         def reset(self, stream):
             operations.append(("reset", self))
 
+        def wait(self, stream):
+            stream.wait_event(self)
+
     class Stream:
         def record_event(self, event):
             operations.append(("record", event))
@@ -248,6 +251,98 @@ def test_graph_without_poll_library_fails_before_recording_work():
     backend._require_graph_methods = lambda: None
     with pytest.raises(RuntimeError, match="requires the shared NZ native dispatcher"):
         backend._submit_graph(None, None, None)
+
+
+def test_eager_submit_reuses_channel_and_only_publishes_active_rows(monkeypatch):
+    from vllm_ascend.expert_offload import native_prefetch
+    from vllm_ascend.expert_offload.cpu_backend import kt_kernel_backend as kt, native_submission, poll_submission
+
+    operations = []
+
+    class ValueEvent:
+        npu_event = 1
+
+        def reset(self, stream):
+            operations.append(("reset", self))
+
+        def wait(self, stream):
+            operations.append(("wait", self))
+
+    # Exercise the production submit entry, slice copies and publication with
+    # CPU tensors. The separate native test consumes these same descriptors.
+    for name in ("empty", "empty_like", "zeros"):
+        factory = getattr(torch, name)
+
+        def unpinned(*args, _factory=factory, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return _factory(*args, **kwargs)
+
+        monkeypatch.setattr(torch, name, unpinned)
+    monkeypatch.setattr(native_prefetch, "NativePrefetchReadyEvent", ValueEvent)
+    worker = native_submission.NativePollWorker.__new__(native_submission.NativePollWorker)
+    worker._arm_host = False
+    worker.channels = []
+    worker.engine = Mock()
+    worker.engine.add.return_value = 0
+    worker._register_dma_layer = Mock(return_value=0)
+    manager = object()
+    fields = ["w13", "w2", "w13_weight_scale", "w2_weight_scale"]
+    plan = SimpleNamespace(fields=[(None, None, None, name) for name in fields],
+                           native_dma_table=lambda: ([1, 2, 3, 4], None, None, None, None))
+    worker._dma_layers = {(id(manager), 0): (0, plan)}
+    monkeypatch.setitem(sys.modules, "kt_kernel", SimpleNamespace(
+        kt_kernel_ext=SimpleNamespace(native_cpu_handle=lambda _: 1)))
+    monkeypatch.setattr(poll_submission, "_WORKER", worker)
+    monkeypatch.setattr(kt, "_graph_capture_active", lambda: False)
+    stream = Mock()
+    monkeypatch.setattr(kt, "_current_stream", lambda _: stream)
+    backend = kt.KtKernelCPUExpertBackend.__new__(kt.KtKernelCPUExpertBackend)
+    backend.config = SimpleNamespace(max_num_tokens=4, hidden_size=3, top_k=2, layer_idx=0)
+    backend._in_flight = backend._eager_submission = None
+    backend._wrapper = SimpleNamespace(cpu_infer=1, max_deferred_experts_per_token=0,
+                                       moe=SimpleNamespace(weight_pointers=lambda: [1, 2, 3, 4],
+                                                           forward_task=Mock(return_value=(2, 3))))
+    backend._host_transfer = SimpleNamespace(layer_idx=0, native_planner=object(),
+                                             layer=SimpleNamespace(log2phy=torch.tensor([1, -1, 0])),
+                                             worker=SimpleNamespace(manager=manager, raise_if_failed=lambda: None))
+    prediction = SimpleNamespace(host_flag=torch.zeros(1, dtype=torch.int32), demand_generation=None)
+    prediction_state = SimpleNamespace(stage=Mock(return_value=prediction))
+    monkeypatch.setattr(native_prefetch, "native_prefetch_state", lambda *_: prediction_state)
+    other_stream = None
+    for generation, rows in enumerate([4, 1, 2, 0], 1):
+        if rows == 2:
+            other_stream, stream = stream, Mock()
+        hidden = torch.full((rows, 3), float(generation))
+        ids = torch.full((rows, 2), generation % 3, dtype=torch.int32)
+        weights = torch.full((rows, 2), generation / 8, dtype=torch.bfloat16)
+        task = backend.submit(layer_idx=0, hidden_states=hidden, topk_ids=ids, topk_weights=weights)
+        site = task._host_context
+        assert site is backend._eager_submission
+        worker.engine.add.assert_called_once()
+        registered = worker.engine.add.call_args.args
+        assert registered[8] == 4 and registered[-1] == site.rows.data_ptr()
+        assert backend._wrapper.moe.forward_task.call_args.args[0] == registered[-1]
+        assert site.host_flag.item() == generation and site.rows.item() == rows
+        if generation in (1, 3):
+            mgr = SimpleNamespace(moe_layers=[object()], _prefetch_demand_context=site)
+            native_prefetch.stage_native_prefetch(mgr, 0, (weights, ids), False)
+            assert prediction.demand_generation.item() == generation
+            assert prediction_state.stage.call_args.args[-1] == site.native_channel
+        torch.testing.assert_close(site.inputs[:rows], hidden.bfloat16())
+        torch.testing.assert_close(site.ids[:rows], ids.long())
+        torch.testing.assert_close(site.weights[:rows], weights.float())
+        torch.testing.assert_close(site.mapping, backend._host_transfer.layer.log2phy)
+        assert operations == [("reset", site.ready), ("reset", site.output_ready)]
+        site.result[:rows].fill_(generation)
+        task.wait_for_weights()
+        task.wait_for_weights()
+        output = task.wait()
+        assert task.host_mapped_result and output.shape == (rows, 3)
+        torch.testing.assert_close(output, hidden.bfloat16())
+        assert operations[2:] == [("wait", site.ready), ("wait", site.output_ready)]
+        assert backend._in_flight is None
+        operations.clear()
+    stream.wait_stream.assert_called_once_with(other_stream)
 
 
 def test_runtime_planner_masks_pinned_inputs_and_queues_mapping_without_dma_wait(runtime):

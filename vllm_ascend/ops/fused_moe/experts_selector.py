@@ -107,6 +107,60 @@ def maybe_prune_topk_experts(
     )
 
 
+def prepare_decode_routes(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    log2phy: torch.Tensor,
+    config,
+    *,
+    router_logits: torch.Tensor | None,
+    scoring_func: str,
+    e_score_correction_bias: torch.Tensor | None,
+    is_hash_routed: bool,
+    routed_topk: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Finalize single-card demand before paging or CPU admission.
+
+    Return final IDs and weights, optional post-prune IDs for substitution
+    statistics, and pruning diagnostics. Inputs are never modified here.
+    """
+    prune_debug = None
+    if getattr(config, "experts_pruning_enabled", False) and topk_weights is not None:
+        from vllm.logger import logger
+
+        logger.info_once(
+            "[EXPERT-PRUNE] entered NPU pruning path: topk=%d thresholds=%s",
+            topk_ids.size(1),
+            tuple(config.experts_pruning_threshold),
+        )
+        topk_weights, topk_ids, prune_debug = maybe_prune_topk_experts(
+            topk_weights, topk_ids, log2phy=log2phy
+        )
+
+    before_substitution = None
+    if config.expert_substitution_enabled and not is_hash_routed and router_logits is not None:
+        if router_logits.shape[-1] == log2phy.numel():
+            before_substitution = topk_ids[:, :routed_topk]
+            replaced = substitute_experts_device(
+                router_logits, before_substitution, log2phy,
+                expert_substitution_threshold=config.expert_substitution_threshold,
+                scoring_func=scoring_func,
+                e_score_correction_bias=e_score_correction_bias,
+            )
+            width = before_substitution.size(1)
+            topk_ids = replaced if width == topk_ids.size(1) else torch.cat((replaced, topk_ids[:, width:]), dim=1)
+        else:
+            from vllm.logger import logger
+
+            logger.warning_once(
+                "[SUBST] router_logits width %d != num_total_experts %d; "
+                "expert substitution is disabled for this layer",
+                router_logits.shape[-1],
+                log2phy.numel(),
+            )
+    return topk_ids, topk_weights, before_substitution, prune_debug
+
+
 @dataclass
 class ExpertSubstitutionPlan:
     """A per-source-expert, all-or-nothing substitution plan."""

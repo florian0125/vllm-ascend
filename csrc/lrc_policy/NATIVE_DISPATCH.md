@@ -1,7 +1,7 @@
-# Native CPU MoE graph dispatch
+# Native CPU MoE dispatch
 
 With CPU MoE enabled, the shared NZ backend uses the native input poll,
-submission and completion threads during captured graph replay.
+submission and completion threads during hybrid eager execution and captured graph replay.
 
 The input stream copies hidden states, routes and the resident mapping before
 publishing a monotonically increasing sequence to coherent pinned host memory.
@@ -22,8 +22,12 @@ When admission produces no loads, the mapping is unchanged, so C++ publishes
 weight readiness directly without a redundant mapping copy. Non-empty expert
 loads are consumed by a separate C++ DMA thread; it never returns through
 pybind or reacquires GIL between jobs. It never gates native CPU submission
-or CPU completion. Eager/prefill retains its existing execution
-path, using the same native planner and shared LRC state.
+or CPU completion. Eager uses one reusable channel per layer. On the compute
+stream it stages only the active rows, copies their count to pinned memory,
+and publishes the sequence last. The planner and CPUInfer task read the same
+count. Fixed graph sites retain their captured row count and input stream.
+The eager value waits use the same native bridge as prefetch
+(`python setup_npu_wait.py build_ext --inplace` in this directory).
 
 ## Native prefetch and demand-first DMA
 
@@ -134,8 +138,8 @@ streams and events, registers pointer/byte tables, and retains all owners.
 The native worker copies each expert's fields, then log2phy, then publishes
 ready on the same DMA stream using `aclrtMemcpyAsync`/`aclrtValueWrite`. It
 neither converts tensors nor calls Python. The C++ submit return means queued,
-not device completion; the graph's ready wait remains required. Eager/prefill
-keeps the existing Torch path. Unsupported prepared layouts fail registration
+not device completion; both hybrid modes wait for readiness. Prefill outside
+the hybrid backend keeps its existing path. Unsupported prepared layouts fail registration
 explicitly rather than silently changing the graph execution path.
 
 Registered plans reject loader writes, buffer replacement and reformatting.

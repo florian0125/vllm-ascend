@@ -107,9 +107,10 @@ def check_npu_only():
         pf_mapping = mapping.copy()
         pf_device_mapping = pf_mapping.copy()
         pf_ready = ready.copy()
-        prefetch = dispatcher.add_prefetch_after(
+        expected_demand = np.array([1], dtype=np.uint32)
+        prefetch = dispatcher.add_prefetch_for_generation(
             addr(pf_flag), addr(pf_ids), addr(pf_weights), addr(pf_mapping), addr(pf_ready),
-            1, 1, 0, 4, 4, 1, planner, demand,
+            1, 1, 0, 4, 4, 1, planner, demand, addr(expected_demand),
         )
         dispatcher.bind_dma_channel(prefetch, pf_dma_layer, addr(pf_device_mapping), pf_device_mapping.nbytes)
 
@@ -133,9 +134,19 @@ def check_npu_only():
         ready[0] = 0
         flag[0] = 2
         assert fixture.wait_value_holding_gil(addr(ready), 1)
+        # No prediction for demand 2. Prefetch 2 belongs to demand 3.
+        pf_ready[0] = 0
+        ready[0] = 0
+        expected_demand[0] = 3
+        order_start = acl.fake_order_size()
+        pf_flag[0] = 2
+        flag[0] = 3
+        assert fixture.wait_value_holding_gil(addr(pf_ready), 1)
+        order = [acl.fake_order_at(i) for i in range(order_start, acl.fake_order_size())]
+        assert order.index(addr(ready)) < order.index(addr(pf_ready))
         dispatcher.close()
-        assert dispatcher.demand_stats() == (2, 2)
-        assert dispatcher.prefetch_stats() == (1, 1)
+        assert dispatcher.demand_stats() == (3, 2)
+        assert dispatcher.prefetch_stats() == (2, 1)
         assert dispatcher.dma_stats() == (2, 3, 3)
         assert dispatcher.stats() == (0, 0)
     finally:
@@ -143,3 +154,63 @@ def check_npu_only():
 
 
 check_npu_only()
+
+
+def check_mixed_cpu_dispatch():
+    """Drive eager and fixed replay channels against the same logical layer."""
+    from types import SimpleNamespace
+
+    engine = NativeCpuDispatcher(fixture.api(), 1, 2, poll_cpu, completion_cpu)
+    try:
+        engine.configure_dma(dma_cpu, 3)
+        sources = np.arange(1, 5, dtype=np.float32).reshape(4, 1)
+        slots = sources[[0, 3]].copy()
+        live = np.array([0, -1, -1, 1], dtype=np.int32)
+        layer = engine.add_dma_layer([[addr(row) for row in sources]], [[addr(row) for row in slots]], [4], 4, 2)
+        state = Policy(1, 4, 2, .9, 1., .5, .3, .01, False)
+        planner = NativeHostPlanner(4, 2, 0, 2, 3, 1, state, [0.] * 4)
+
+        def channel(capacity, eager):
+            c = SimpleNamespace(flag=np.zeros(1, np.uint32), rows=np.array([capacity], np.int32),
+                                ready=np.zeros(1, np.uint64), done=np.zeros(1, np.uint64),
+                                ids=np.zeros((capacity, 3), np.int32), weights=np.zeros((capacity, 3), np.float32),
+                                inputs=np.zeros(capacity, np.float32), output=np.zeros(capacity, np.float32),
+                                mapping=live.copy(), task=fixture.task())
+            fixture.set_scalar_experts(c.task, addr(c.rows), 3, addr(c.ids), addr(c.weights), addr(c.inputs), addr(c.output))
+            task = fixture.address(c.task)
+            optional = (addr(c.rows),) if eager else ()
+            index = engine.add(addr(c.flag), task, (fixture.entry(), task), addr(c.ids), addr(c.weights),
+                               addr(c.mapping), addr(c.done), addr(c.ready), capacity, 3, 0, 4, 4, planner, *optional)
+            engine.bind_dma_channel(index, layer, addr(live), live.nbytes)
+            return c
+
+        eager, replay = channel(4, True), channel(2, False)
+        steps = [(eager, 4), (eager, 1), (replay, 2), (replay, 2), (eager, 0), (eager, 3)]
+        for step, (c, n) in enumerate(steps, 1):
+            c.rows[0] = n
+            routes = [0, *np.flatnonzero(live < 0)]
+            c.mapping[:] = live
+            c.ids[:] = 3
+            c.ids[:n] = routes
+            c.weights[:] = [.5, .25, .25]
+            c.inputs[:] = step + np.arange(len(c.inputs))
+            c.output.fill(-99)
+            c.ready[0] = c.done[0] = 0
+            initial_step = state.step(0)
+            assert fixture.publish_and_wait_holding_gil(
+                addr(c.flag), int(c.flag[0]) + 1, addr(c.ready), addr(c.done))
+            assert state.step(0) == initial_step + n
+            assert (c.ids[n:] == 3).all() and (c.output[n:] == -99).all()
+            if n:
+                assert (c.ids[:n] >= 0).sum() == n  # One CPU expert per row.
+                npu = sum(slots[live[e], 0] * w for e, w in zip(routes, [.5, .25, .25]) if live[e] >= 0)
+                expected = sum((e + 1) * w for e, w in zip(routes, [.5, .25, .25]))
+                np.testing.assert_array_equal(c.output[:n] + npu * c.inputs[:n], expected * c.inputs[:n])
+        assert engine.stats() == (len(steps), len(steps))
+        assert engine.dma_stats()[0] == 5
+        print("EAGER_VARIABLE_AND_FIXED_REPLAY_MIXED_GIL_HELD_OUTPUT_OK", engine.stats(), flush=True)
+    finally:
+        engine.close()
+
+
+check_mixed_cpu_dispatch()

@@ -16,7 +16,7 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.expert_offload.decode_stats import get_decode_stats
 from vllm_ascend.expert_offload.expert_predictor import maybe_create_driver
 from vllm_ascend.expert_offload.h2d_transfer import (
@@ -29,9 +29,8 @@ from vllm_ascend.expert_offload.h2d_transfer import (
 from vllm_ascend.expert_offload.lrc_policy import CppLRCExpertCachePolicy, LRCExpertCachePolicy
 from vllm_ascend.ops.fused_moe.experts_selector import (
     commit_expert_substitutions,
-    maybe_prune_topk_experts,
     plan_expert_substitutions,
-    substitute_experts_device,
+    prepare_decode_routes,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -374,7 +373,7 @@ class ExpertOffloadManager:
         # finalize, so a pool slot stays valid until a different model layer
         # overwrites it (round-robin p = L % ndl).
         # _prefill_pool_owner[p] = model layer_idx currently held by pool
-        # slot p, or -1 when the slot content is unknown.
+        # slot p, or -1 when it has holes or has not been initialized.
         self._prefill_pool_owner: list[int] = []
         # Per-layer host copy of the decode-pool residency (int32 [ntotal],
         # decode slot or -1), captured by the last prefill load of that layer
@@ -1791,7 +1790,7 @@ class ExpertOffloadManager:
         ntotal = self.num_total_experts
         is_w8a8 = self._prefill_w13[pool_slot].dtype == torch.int8
 
-        split = self.offload_config.prefill_split_gmm
+        split = self._prefill_can_split()
         delta = self.offload_config.prefill_delta_load or split
 
         if self._debug:
@@ -1805,13 +1804,6 @@ class ExpertOffloadManager:
         # itself is already up to date (decode LRC may have swapped experts
         # between prefill forwards).  FUSED_MC2 fuses dispatch+MLP+combine
         # and cannot be row-split — fall back to a full (non-holey) pool.
-        if split:
-            from vllm_ascend.ascend_forward_context import MoECommType
-
-            if _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2:
-                split = False
-                delta = delta and self.offload_config.prefill_delta_load
-
         owner_hit = delta and self._prefill_pool_owner[pool_slot] == layer_idx
         residency = None
         if delta and (split or not owner_hit):
@@ -1836,6 +1828,9 @@ class ExpertOffloadManager:
             return
 
         tasks, n_h2d, n_d2d, n_skip = self._build_prefill_load_tasks(layer_idx, pool_slot, residency)
+        # This fallback may reuse a slot across forwards or between single-slot
+        # layers. Order both copy streams after the previous compute reader.
+        self.load_stream.wait_stream(torch_npu.npu.current_stream())
         _t2 = time.perf_counter() if _diag else 0
         # Split the batch by direction: the resident-expert D2D copies
         # (decode slots -> pool) go to a side stream and overlap the
@@ -1869,7 +1864,7 @@ class ExpertOffloadManager:
             _t6 = time.perf_counter() if _diag else 0
         if _diag:
             logger.info("[PREFILL-TIMING] layer=%d h2d=%d d2d=%d skip=%d residency_ms=%.3f build_ms=%.3f d2d_submit_ms=%.3f h2d_submit_ms=%.3f scale_ms=%.3f sync_ms=%.3f total_ms=%.3f", layer_idx, n_h2d, n_d2d, n_skip, 1000*(_t1-_t0), 1000*(_t2-_t1), 1000*(_t3-_t2), 1000*(_t4-_t3), 1000*(_t5-_t4), 1000*(_t6-_t5), 1000*(_t6-_t0))
-        self._prefill_pool_owner[pool_slot] = layer_idx
+        self._prefill_pool_owner[pool_slot] = -1 if n_skip else layer_idx
 
         if self._debug:
             logger.info(
@@ -1877,11 +1872,14 @@ class ExpertOffloadManager:
                 layer_idx, pool_slot, n_h2d, n_d2d, n_skip, split, d2d_evt is not None,
             )
 
+    def _prefill_can_split(self) -> bool:
+        return self.offload_config.prefill_split_gmm and _EXTRA_CTX.moe_comm_type != MoECommType.FUSED_MC2
+
     def _build_prefill_load_tasks(self, layer_idx: int, pool_slot: int, residency):
         """Build the (delta-aware) copy tasks that fill pool_slot for
         layer_idx.  Returns (tasks, n_h2d, n_d2d, n_skip)."""
         ntotal = self.num_total_experts
-        split = self.offload_config.prefill_split_gmm
+        split = self._prefill_can_split()
         tasks = []
         n_h2d = n_d2d = n_skip = 0
         for eid in range(ntotal):
@@ -2058,9 +2056,8 @@ class ExpertOffloadManager:
         return host
 
     def _prefill_pipe_active(self) -> bool:
-        """Pipelined prefill loads are available whenever the prefill pool
-        is in use: _prefill_kick_load relies only on the slot-event table."""
-        return self._prefill_initialized and not self._skip_prefill
+        """Overlapping the next layer's load requires a second weight slot."""
+        return self._prefill_initialized and not self._skip_prefill and self.num_device_layers > 1
 
     def _prefill_pipe_update(self, layer_idx: int) -> None:
         """update_weights prefill branch, pipelined.
@@ -2123,14 +2120,14 @@ class ExpertOffloadManager:
         with torch_npu.npu.stream(self.load_stream):
             if wait_event is not None:
                 self.load_stream.wait_event(wait_event)
-            tasks, _, _, _ = self._build_prefill_load_tasks(layer_idx, pool_slot, residency)
+            tasks, _, _, n_skip = self._build_prefill_load_tasks(layer_idx, pool_slot, residency)
             self._get_h2d_transport().copy_batch(tasks)
             self._refresh_prefill_fp32_scale(pool_slot, self.num_total_experts)
             evt = torch_npu.npu.Event()
             self.load_stream.record_event(evt)
         self._prefill_slot_load_done[pool_slot] = evt
         self._prefill_slot_load_target[pool_slot] = layer_idx
-        self._prefill_pool_owner[pool_slot] = layer_idx
+        self._prefill_pool_owner[pool_slot] = -1 if n_skip else layer_idx
         if self._debug:
             logger.info("[PREFILL_PIPE] kicked load layer=%d slot=%d", layer_idx, pool_slot)
 
@@ -2502,82 +2499,35 @@ class ExpertOffloadManager:
                 # Profile run or pool not ready — bail out gracefully
                 return 0
 
-        prune_debug = None
-        if self.offload_config.experts_pruning_enabled and topk_weights is not None:
-            logger.info_once(
-                "[EXPERT-PRUNE] entered NPU pruning path: topk=%d thresholds=%s",
-                self.topk,
-                tuple(self.offload_config.experts_pruning_threshold),
-            )
-            pruned_weights, pruned_ids, prune_debug = maybe_prune_topk_experts(
-                topk_weights,
-                topk_ids,
-                log2phy=log2phy,
-            )
-            # 必须原地写回，因为w4a8.py仍然持有原Tensor。
-            topk_weights.copy_(pruned_weights)
-            topk_ids.copy_(pruned_ids)
+        final_ids, final_weights, before_substitution, prune_debug = prepare_decode_routes(
+            topk_ids, topk_weights, log2phy, self.offload_config, router_logits=router_logits,
+            scoring_func=scoring_func, e_score_correction_bias=e_score_correction_bias,
+            is_hash_routed=is_hash_routed, routed_topk=self.topk,
+        )
         prune_debug_h = None
         if prune_debug is not None:
             prune_debug_npu = prune_debug.permute(1, 0, 2).contiguous()
             prune_debug_h = self.prune_debug_h[:num_tokens]
-            prune_debug_h.copy_(
-                prune_debug_npu,
-                non_blocking=_EXTRA_CTX.capturing,
-            )
-        topk_ids_h = self.topk_ids_h[:num_tokens]
-        do_substitution = (
-            self.offload_config.expert_substitution_enabled
-            and not is_hash_routed
-            and router_logits is not None
-            and router_logits.shape[-1] == self.num_total_experts
-        )
-        if (
-            self.offload_config.expert_substitution_enabled
-            and not is_hash_routed
-            and router_logits is not None
-            and router_logits.shape[-1] != self.num_total_experts
-        ):
-            logger.warning_once(
-                "[SUBST] router_logits width %d != num_total_experts %d; "
-                "expert substitution is disabled for this layer",
-                router_logits.shape[-1],
-                self.num_total_experts,
-            )
+            prune_debug_h.copy_(prune_debug_npu, non_blocking=_EXTRA_CTX.capturing)
+
+        # Snapshot post-prune IDs before updating the caller's routing tensors.
+        do_substitution = before_substitution is not None
+        topk_ids_gt_h = None
+        if do_substitution and self.topk_ids_gt_h is not None:
+            topk_ids_gt_h = self.topk_ids_gt_h[:num_tokens]
+            topk_ids_gt_h.copy_(before_substitution, non_blocking=_EXTRA_CTX.capturing)
+        if final_ids is not topk_ids:
+            topk_ids.copy_(final_ids)
+        if final_weights is not topk_weights:
+            topk_weights.copy_(final_weights)
 
         topk_weights_h = None
         if topk_weights is not None and self.cache_policy is not None and self.offload_config.cache_router_weight != 0:
             topk_weights_h = self.topk_weights_h[:num_tokens]
             topk_weights_h.copy_(topk_weights.to(dtype=torch.float32), non_blocking=_EXTRA_CTX.capturing)
-        # substitution now runs on the NPU
-        # Replaces the router_logits_h / e_score_correction_bias_h staging (an
-        # [n, 256] fp32 D2H per layer per step) and the whole
-        # plan_expert_substitutions Python block
-        topk_ids_gt_h = None
-        if do_substitution:
-            if self.topk_ids_gt_h is not None:
-                # Ground truth G for hit_pre / pred_acc / subst (§3.6), staged
-                # BEFORE the mutation below. Deliberately NOT gated on
-                # stats.collecting the way the old host clone was: this line is
-                # captured, so a branch on a flag that flips at arming time
-                # would be frozen to whatever it was at capture. 72 bytes.
-                topk_ids_gt_h = self.topk_ids_gt_h[:num_tokens]
-                topk_ids_gt_h.copy_(topk_ids[:, : self.topk], non_blocking=_EXTRA_CTX.capturing)
-            substituted_ids = substitute_experts_device(
-                router_logits,
-                topk_ids[:, : self.topk],
-                log2phy,
-                expert_substitution_threshold=(self.offload_config.expert_substitution_threshold),
-                scoring_func=scoring_func,
-                e_score_correction_bias=e_score_correction_bias,
-            )
-            # In-place so every downstream consumer (log2phy gather, dispatch,
-            # GMM) sees the substituted ids. The previous code mutated this
-            # same tensor the same way, just after the callback instead of
-            # before. Same stream, so the gt D2H above reads pre-mutation.
-            topk_ids[:, : self.topk].copy_(substituted_ids)
         log2phy_h = self.log2phy_h
         log2phy_np = self.log2phy_np
+        topk_ids_h = self.topk_ids_h[:num_tokens]
         topk_ids_h.copy_(topk_ids, non_blocking=_EXTRA_CTX.capturing)
         log2phy_h.copy_(log2phy, non_blocking=_EXTRA_CTX.capturing)
 

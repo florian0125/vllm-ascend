@@ -298,33 +298,19 @@ def begin_hybrid_routes(
                                  executor.layer_idx, tuple(hidden_states.shape), type(pending_event).__name__)
                 raise
 
-    # Reuse the paging route substitution before deciding CPU/NPU ownership.
-    # Hash-routed layers are intentionally excluded, just as in update_weights.
-    if (transfer_manager is not None
-            and transfer_manager.offload_config.expert_substitution_enabled
-            and not is_hash_routed and router_logits is not None
-            and router_logits.shape[-1] == transfer_manager.num_total_experts):
-        from vllm.logger import logger
-        logger.info_once("[HYBRID-STACK] NPU substitution enabled threshold=%s",
-                         transfer_manager.offload_config.expert_substitution_threshold)
-        from vllm_ascend.ops.fused_moe.experts_selector import substitute_experts_device
-        substituted_ids = substitute_experts_device(
-            router_logits, topk_ids, log2phy,
-            expert_substitution_threshold=transfer_manager.offload_config.expert_substitution_threshold,
-            scoring_func=scoring_func,
-            e_score_correction_bias=e_score_correction_bias,
+        from vllm_ascend.ops.fused_moe.experts_selector import prepare_decode_routes
+
+        if getattr(transfer_manager.offload_config, "experts_pruning_enabled", False):
+            # Hybrid accepts IDs beyond the resident map. Paging already handles
+            # negative sentinels; keep their scores intact for the pruning threshold.
+            in_bounds = topk_ids < log2phy.numel()
+            topk_ids = torch.where(in_bounds, topk_ids, -1)
+            topk_weights = torch.where(in_bounds, topk_weights, 0)
+        topk_ids, topk_weights, _, _ = prepare_decode_routes(
+            topk_ids, topk_weights, log2phy, transfer_manager.offload_config, router_logits=router_logits,
+            scoring_func=scoring_func, e_score_correction_bias=e_score_correction_bias,
+            is_hash_routed=is_hash_routed,
         )
-        topk_ids.copy_(substituted_ids)
-
-    # Threshold pruning belongs to routing, not to the paging operation that
-    # hybrid execution replaces. Use the final pruned routes for both devices.
-    if transfer_manager is not None and getattr(transfer_manager.offload_config, "experts_pruning_enabled", False):
-        valid = (topk_ids >= 0) & (topk_ids < log2phy.numel())
-        topk_ids = torch.where(valid, topk_ids, -1)
-        topk_weights = torch.where(valid, topk_weights, 0)
-        from vllm_ascend.ops.fused_moe.experts_selector import maybe_prune_topk_experts
-
-        topk_weights, topk_ids, _ = maybe_prune_topk_experts(topk_weights, topk_ids, log2phy=log2phy)
     return PreparedHybridRoutes(
         executor,
         hidden_states=hidden_states,

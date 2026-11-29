@@ -120,6 +120,7 @@ class NativeRouteSite:
         self.device_flag, self.host_flag = flags
         self.native_channel = None
         self.dependency = None
+        self.demand_generation = None
 
     def publish(self):
         # Reset and route/mapping D2H are already queued on this stream.
@@ -232,6 +233,12 @@ def stage_native_prefetch(manager, next_idx, predicted, capturing):
         return None
     context = getattr(manager, "_prefetch_demand_context", None)
     site = state.stage(predicted, capturing, getattr(context, "native_channel", None))
+    if getattr(context, "device_flag", None) is not None:
+        # A demand may have skipped prediction. Snapshot its device sequence
+        # before publishing this site's independent, contiguous notification.
+        if site.demand_generation is None:
+            site.demand_generation = torch.empty_like(site.host_flag, pin_memory=True)
+        site.demand_generation.copy_(context.device_flag, non_blocking=True)
     return site
 
 

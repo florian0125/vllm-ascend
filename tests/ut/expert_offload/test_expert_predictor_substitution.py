@@ -23,6 +23,8 @@ from vllm_ascend.expert_offload.expert_predictor import (
     create_predictor,
     valid_predictor_names,
 )
+from vllm_ascend.expert_offload.hybrid_executor import attach_hybrid_expert_executor, begin_hybrid_routes
+from vllm_ascend.ops.fused_moe import experts_selector
 from vllm_ascend.ops.fused_moe.experts_selector import (
     substitute_experts,
     substitute_experts_device,
@@ -241,11 +243,9 @@ def test_device_substitution_keeps_confident_misses_and_resident_routes():
     ).tolist() == [[0, 1]]
 
 
-def test_update_weights_stages_ground_truth_before_substituting_in_place():
-    """Wiring: the pre-substitution ids must reach topk_ids_gt_h BEFORE the
-    device write-back, topk_ids must be mutated in place so the GMM sees the
-    substituted routing, and the callback must get the 8-tuple form."""
-    layer = SimpleNamespace(w13_weight=torch.zeros(2, 1))
+@pytest.fixture
+def paging_manager(monkeypatch):
+    layer = SimpleNamespace(w13_weight=torch.zeros(2, 1), offload_layer_idx=0)
     manager = ExpertOffloadManager.__new__(ExpertOffloadManager)
     manager.offload_config = ExpertOffloadConfig(
         {
@@ -270,27 +270,117 @@ def test_update_weights_stages_ground_truth_before_substituting_in_place():
     manager.topk_weights_h = torch.zeros((4, 2))
     manager.log2phy_h = torch.zeros(5, dtype=torch.int32)
     manager.log2phy_np = manager.log2phy_h.numpy()
+    monkeypatch.setattr(
+        experts_selector, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=manager.offload_config)
+    )
+    monkeypatch.setattr(experts_selector, "_prune_thr_npu", None)
+    monkeypatch.setattr("vllm.forward_context.is_forward_context_available", lambda: False)
 
-    topk_ids = torch.tensor([[0, 1]], dtype=torch.int32)
     with (
         patch("vllm_ascend.expert_offload.expert_offload_manager.torch_npu", MagicMock(), create=True),
         patch("vllm_ascend.expert_offload.expert_offload_manager.get_subscribed_compute_streams", return_value=set()),
         patch("vllm_ascend.expert_offload.expert_offload_manager._EXTRA_CTX", SimpleNamespace(capturing=False)),
     ):
-        manager.update_weights(
-            layer,
-            topk_ids,
-            _log2phy(5, [2]),
-            router_logits=_logits([[0.30, 0.26, 0.25, 0.10, 0.09]]),
-            scoring_func="softmax",
-        )
+        yield manager
+
+
+def test_update_weights_stages_ground_truth_before_substituting_in_place(paging_manager):
+    """Paging preserves GT before changing the ids observed by the GMM."""
+    manager = paging_manager
+    topk_ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    manager.update_weights(
+        manager.moe_layers[0], topk_ids, _log2phy(5, [2]),
+        router_logits=_logits([[0.30, 0.26, 0.25, 0.10, 0.09]]),
+    )
 
     assert manager.topk_ids_gt_h[:1].tolist() == [[0, 1]]  # before mutation
     assert topk_ids.tolist() == [[0, 2]]  # mutated in place
     assert manager.topk_ids_h[:1].tolist() == [[0, 2]]  # staged after
     args = manager._update_weights_guarded.call_args.args[0]
-    assert len(args) == 8 and args[5] is False and args[6] is True
+    assert args[5] is False and args[6] is True and args[8] is None
     assert torch.equal(args[7], torch.tensor([[0, 1]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "prune,substitute,hash_routed,second_expert",
+    [
+        (False, False, False, 1),
+        (False, True, False, 2),
+        (True, False, False, -1),
+        (True, True, False, -1),
+        (False, True, True, 1),
+    ],
+)
+def test_paging_and_cpu_admission_receive_the_same_routes(
+    paging_manager, prune, substitute, hash_routed, second_expert
+):
+    manager = paging_manager
+    manager.offload_config = ExpertOffloadConfig(
+        {
+            "experts_pruning_enabled": prune,
+            "experts_pruning_threshold": [0.0, 0.2],
+            "expert_substitution_enabled": substitute,
+            "expert_substitution_threshold": 0.05,
+        }
+    )
+    layer = manager.moe_layers[0]
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    scores = torch.tensor([[0.7998, 0.101, 0.099, 0.0001, 0.0001]])
+    weights = scores[:, :2] / scores[:, :2].sum()
+    routing = dict(router_logits=scores.log(), is_hash_routed=hash_routed)
+    mapping = _log2phy(5, [0, 2])
+    paging_ids, paging_weights = ids.clone(), weights.clone()
+    manager.update_weights(layer, paging_ids, mapping.clone(), paging_weights, **routing)
+    assert paging_ids.tolist() == [[0, second_expert]]
+    expected_weights = weights.clone()
+    if second_expert == -1:
+        expected_weights[0, 1] = 0
+    torch.testing.assert_close(paging_weights, expected_weights)
+    if substitute and not hash_routed:
+        gt = manager._update_weights_guarded.call_args.args[0][7]
+        assert gt.tolist() == [[0, -1 if prune else 1]]
+
+    backend = SimpleNamespace(max_num_tokens=1, _host_transfer=object(), submit=MagicMock())
+    attach_hybrid_expert_executor(layer, backend, layer_idx=0)
+    plan = begin_hybrid_routes(
+        layer, hidden_states=torch.ones(1, 2), topk_ids=ids, topk_weights=weights,
+        log2phy=mapping, transfer_manager=manager, **routing,
+    ).finish()
+    submitted = backend.submit.call_args.kwargs
+    torch.testing.assert_close(submitted["topk_ids"], paging_ids)
+    torch.testing.assert_close(submitted["topk_weights"], paging_weights)
+    assert plan.cpu_topk_ids.tolist() == [[-1, 1 if second_expert == 1 else -1]]
+    torch.testing.assert_close(plan.cpu_topk_weights + plan.npu_topk_weights, paging_weights)
+    assert not ((plan.cpu_topk_weights != 0) & (plan.npu_topk_weights != 0)).any()
+
+
+def test_pruning_preserves_sentinel_score_and_hybrid_skips_out_of_bounds(paging_manager):
+    manager = paging_manager
+    manager.offload_config = ExpertOffloadConfig(
+        {"experts_pruning_enabled": True, "experts_pruning_threshold": [0.0, 0.2]}
+    )
+    layer = manager.moe_layers[0]
+    mapping = _log2phy(5, [0, 2])
+    ids = torch.tensor([[-1, 1], [0, 5]], dtype=torch.int32)
+    weights = torch.tensor([[0.9, 0.1], [0.9, 0.1]])
+    # The negative sentinel's score still participates in the paging threshold.
+    paging_ids, paging_weights = ids[:1].clone(), weights[:1].clone()
+    manager.update_weights(layer, paging_ids, mapping.clone(), paging_weights)
+    assert paging_ids.tolist() == [[-1, -1]]
+    torch.testing.assert_close(paging_weights, torch.tensor([[0.9, 0.0]]))
+
+    backend = SimpleNamespace(max_num_tokens=2, _host_transfer=object(), submit=MagicMock())
+    attach_hybrid_expert_executor(layer, backend, layer_idx=0)
+    plan = begin_hybrid_routes(
+        layer, hidden_states=torch.ones(2, 2), topk_ids=ids, topk_weights=weights,
+        log2phy=mapping, transfer_manager=manager,
+    ).finish()
+    submitted_ids = backend.submit.call_args.kwargs["topk_ids"]
+    torch.testing.assert_close(submitted_ids[:1], paging_ids)
+    assert submitted_ids[1].tolist() == [0, -1]
+    assert plan.cpu_topk_ids.tolist() == [[-1, -1], [-1, -1]]
+    torch.testing.assert_close(plan.cpu_topk_weights, torch.zeros_like(weights))
+    torch.testing.assert_close(plan.npu_topk_weights, torch.tensor([[0.0, 0.0], [0.9, 0.0]]))
 
 
 def test_update_weights_callback_reports_substitution_against_ground_truth():
@@ -300,6 +390,8 @@ def test_update_weights_callback_reports_substitution_against_ground_truth():
     record_layer = MagicMock()
     manager = ExpertOffloadManager.__new__(ExpertOffloadManager)
     manager.topk = 2
+    manager.num_total_experts = 5
+    manager.offload_config = SimpleNamespace(experts_pruning_enabled=False)
     manager._debug = False
     manager.cache_policy = None
     manager.load_stream = MagicMock()
@@ -322,6 +414,7 @@ def test_update_weights_callback_reports_substitution_against_ground_truth():
         False,
         True,
         torch.tensor([[0, 1]], dtype=torch.int32),  # topk_ids_gt_h, pre-subst
+        None,  # prune_debug_h
     )
     with patch(
         "vllm_ascend.expert_offload.expert_offload_manager.torch_npu.npu.stream",

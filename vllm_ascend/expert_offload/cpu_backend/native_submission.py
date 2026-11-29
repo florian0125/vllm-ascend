@@ -70,27 +70,34 @@ class NativePollWorker:
         return index
 
     def register(self, backend, hidden, stream, ready, hostflag, before_submit=None):
-        from kt_kernel import kt_kernel_ext
         from kt_kernel.experts_base import KExpertsCPUBuffer
 
         context = getattr(before_submit, "__self__", None)
         if context is None or context.transfer.native_planner is None:
             raise RuntimeError("Native dispatch requires a registered native host admission context")
         wrapper = backend._wrapper
-        if wrapper.max_deferred_experts_per_token:
-            raise ValueError("Native dispatch does not support deferred CPU experts")
         flat = hidden.view(-1, hidden.shape[-1])
         inputs, ids, _, weights, outputs, batches, _ = KExpertsCPUBuffer.get_buffer(flat, backend.config.top_k)
         slot = wrapper.layer_idx % KExpertsCPUBuffer.buffer_depth
-        if weights[slot].dtype != torch.float32 or not ids[slot].is_contiguous() or not context.mapping.is_contiguous():
-            raise ValueError("Native dispatch requires contiguous IDs/mapping and float32 route weights")
         result = outputs[slot]
         if self._arm_host:
             from .mapped_combine import arm_graph_result
             result = arm_graph_result(self.device, result.shape, slot)
-        task = wrapper.moe.forward_task(
-            batches[slot].data_ptr(), ids[slot].size(-1), ids[slot].data_ptr(),
-            weights[slot].data_ptr(), inputs[slot].data_ptr(), result.data_ptr(), False)
+        self.register_cpu_buffers(backend, context, ready, hostflag, inputs[slot], ids[slot],
+                                  weights[slot], result, batches[slot])
+        return result
+
+    def register_cpu_buffers(self, backend, context, ready, hostflag, inputs, ids, weights, result, batch,
+                             *, variable_batch=False):
+        from kt_kernel import kt_kernel_ext
+
+        wrapper = backend._wrapper
+        if wrapper.max_deferred_experts_per_token:
+            raise ValueError("Native dispatch does not support deferred CPU experts")
+        if weights.dtype != torch.float32 or not ids.is_contiguous() or not context.mapping.is_contiguous():
+            raise ValueError("Native dispatch requires contiguous IDs/mapping and float32 route weights")
+        task = wrapper.moe.forward_task(batch.data_ptr(), ids.size(-1), ids.data_ptr(), weights.data_ptr(),
+                                        inputs.data_ptr(), result.data_ptr(), False)
         # Owners remain alive until graphs have retired and native threads joined.
         dma_layer = self._register_dma_layer(context.transfer)
         manager = context.transfer.worker.manager
@@ -101,18 +108,18 @@ class NativePollWorker:
         if wrapper.moe.weight_pointers() != expected:
             raise RuntimeError("NZ CPU and native DMA must read the exact same source bytes")
         index = len(self.channels)
-        self.channels.append((backend, hidden, ready, hostflag, context, task))
+        row_count = (batch.data_ptr(),) if variable_batch else ()
         native = self.engine.add(
             hostflag.data_ptr(), kt_kernel_ext.native_cpu_handle(wrapper.cpu_infer), task,
-            ids[slot].data_ptr(), weights[slot].data_ptr(), context.mapping.data_ptr(),
-            int(ready.npu_event), int(context.ready.npu_event), flat.shape[0], ids[slot].shape[-1], backend.config.layer_idx,
-            ids[slot].element_size(), context.mapping.element_size(), context.transfer.native_planner)
+            ids.data_ptr(), weights.data_ptr(), context.mapping.data_ptr(),
+            int(ready.npu_event), int(context.ready.npu_event), ids.size(0), ids.size(1), backend.config.layer_idx,
+            ids.element_size(), context.mapping.element_size(), context.transfer.native_planner, *row_count)
+        self.channels.append((backend, ready, hostflag, context, task, inputs, ids, weights, result, batch))
         if native != index:
             raise RuntimeError("Native task registration mismatch")
         self.engine.bind_dma_channel(index, dma_layer, context.transfer.layer.log2phy.data_ptr(),
                                      context.mapping.numel() * context.mapping.element_size())
         context.native_channel = index
-        return result
 
     def register_npu_demand(self, site):
         dma_layer = self._register_dma_layer(site.transfer)
@@ -134,6 +141,9 @@ class NativePollWorker:
         self.prefetch_sites[index] = site
         register = self.engine.add_prefetch_after if site.dependency is not None else self.engine.add_prefetch
         dependency = (site.dependency,) if site.dependency is not None else ()
+        if getattr(site, "demand_generation", None) is not None:
+            register = self.engine.add_prefetch_for_generation
+            dependency = (site.dependency, site.demand_generation.data_ptr())
         native = register(
             site.host_flag.data_ptr(), site.ids.data_ptr(), site.weights.data_ptr(), site.mapping.data_ptr(),
             int(site.ready.npu_event), site.ids.shape[0], site.ids.shape[1], site.transfer.layer_idx,
@@ -174,3 +184,52 @@ class NativePollWorker:
                 plan.native_dma_live = False
             _LOG.info("CPU MoE native dispatcher retired: submitted=%d completed=%d", *self.engine.stats())
             self._closed = True
+
+
+class EagerSubmission:
+    """One reusable native channel per layer. Only active rows cross the bus."""
+
+    def __init__(self, worker, backend, hidden, stream):
+        from ..native_prefetch import NativePrefetchReadyEvent
+
+        self.transfer = backend._host_transfer
+        self.stream = stream
+        self.ready = NativePrefetchReadyEvent()
+        self.output_ready = NativePrefetchReadyEvent()
+        self.device_flag = torch.zeros(1, dtype=torch.int32, device=hidden.device)
+        self.device_rows = torch.empty_like(self.device_flag)
+        self.host_flag = torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True)
+        self.rows = torch.empty_like(self.host_flag, pin_memory=True)
+        self.mapping = torch.empty_like(self.transfer.layer.log2phy, device="cpu", pin_memory=True)
+        shape = (backend.max_num_tokens, backend.config.hidden_size)
+        routes = (backend.max_num_tokens, backend.config.top_k)
+        self.inputs = torch.empty(shape, dtype=torch.bfloat16, device="cpu", pin_memory=True)
+        self.ids = torch.empty(routes, dtype=torch.int64, device="cpu", pin_memory=True)
+        self.weights = torch.empty(routes, dtype=torch.float32, device="cpu", pin_memory=True)
+        if worker._arm_host:
+            from .mapped_combine import arm_graph_result
+
+            # Non-negative slots belong to kt-kernel's graph buffer ring.
+            self.result = arm_graph_result(worker.device, shape, -1 - len(worker.channels))
+        else:
+            self.result = torch.empty_like(self.inputs, pin_memory=True)
+        worker.register_cpu_buffers(backend, self, self.output_ready, self.host_flag, self.inputs,
+                                     self.ids, self.weights, self.result, self.rows, variable_batch=True)
+
+    def publish(self, stream, hidden, ids, weights):
+        # Earlier consumers (including mapped combine) precede the next reset
+        # on the same stream. Carry that dependency over a compute-stream change.
+        if stream != self.stream:
+            stream.wait_stream(self.stream)
+            self.stream = stream
+        count = ids.size(0)
+        self.ready.reset(stream)
+        self.output_ready.reset(stream)
+        self.mapping.copy_(self.transfer.layer.log2phy, non_blocking=True)
+        self.inputs[:count].copy_(hidden.reshape(count, self.inputs.size(1)).to(self.inputs.dtype), non_blocking=True)
+        self.ids[:count].copy_(ids.to(self.ids.dtype), non_blocking=True)
+        self.weights[:count].copy_(weights.to(self.weights.dtype), non_blocking=True)
+        self.rows.copy_(self.device_rows.fill_(count), non_blocking=True)
+        self.device_flag.add_(1)
+        self.host_flag.copy_(self.device_flag, non_blocking=True)
+        return self.result[:count]
