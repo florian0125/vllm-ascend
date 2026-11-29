@@ -112,9 +112,6 @@ def _shared_cpu_graph_stream(device: torch.device):
 # keeps working for eager decode.
 _GRAPH_REQUIRED_METHODS = (
     "copy_inputs_to_cpu_buffers",
-    "forward_on_pinned_buffers",
-    "drain_pinned_forward",
-    "get_forward_output_buffers",
     "set_capture_batch_sizes",
 )
 
@@ -165,8 +162,7 @@ class _KtKernelGraphExpertTask:
 
     def __init__(self, backend: "KtKernelCPUExpertBackend",
                  hidden_states: torch.Tensor, stream, output_ready,
-                 result: torch.Tensor | None, inputs_ready,
-                 cpu_stream=None, submitted_event=None,
+                 result: torch.Tensor, inputs_ready, context,
                  input_published_event=None) -> None:
         self._backend = backend
         self._hidden_states = hidden_states
@@ -174,12 +170,10 @@ class _KtKernelGraphExpertTask:
         # Retain events and buffers for the capture/replay lifetime.
         self._output_ready = output_ready
         self._inputs_ready = inputs_ready
-        self._cpu_stream = cpu_stream
-        self.submitted_event = submitted_event
+        self._host_context = context
         self._input_published_event = input_published_event
         self._inputs_joined = False
         self._weight_wait_enqueued = False
-        self._npu_done = None
         self._result: torch.Tensor | None = result
         self._error: BaseException | None = None
         self._finished = False
@@ -191,12 +185,10 @@ class _KtKernelGraphExpertTask:
             self._inputs_joined = True
 
     def wait_for_weights(self):
-        context = getattr(self, "_host_context", None)
-        if context is None or self._weight_wait_enqueued:
+        if self._weight_wait_enqueued:
             return
-        context.transfer.worker.raise_if_failed()
         self.join_input_stream()
-        context.ready.wait(self._stream)
+        self._host_context.ready.wait(self._stream)
         self._weight_wait_enqueued = True
 
     def wait(self) -> torch.Tensor:
@@ -351,8 +343,7 @@ class KtKernelCPUExpertBackend:
             self._eager_submission = EagerSubmission(_WORKER, self, hidden_states, stream)
         site = self._eager_submission
         result = site.publish(stream, hidden_states, topk_ids, topk_weights)
-        task = _KtKernelGraphExpertTask(self, hidden_states, stream, site.output_ready, result, None)
-        task._host_context = site
+        task = _KtKernelGraphExpertTask(self, hidden_states, stream, site.output_ready, result, None, site)
         self._in_flight = task
         return task
 
@@ -364,12 +355,7 @@ class KtKernelCPUExpertBackend:
     ) -> _KtKernelGraphExpertTask:
         """Record this layer's CPU MoE into the graph being captured.
 
-        Nothing here may block the host.  ``submit_forward`` and
-        ``sync_forward`` both drain the WorkerPool on the calling thread, so
-        inside a capture they would run exactly once -- at capture time -- and
-        every replay would then run the NPU half of the layer with no CPU half
-        at all, which surfaces as a quietly wrong result rather than as a
-        failure.
+        The device publishes a new input sequence on each replay.
         """
         self._require_graph_methods()
         if not hasattr(self, "_poll_sequence_slots"):
@@ -387,8 +373,7 @@ class KtKernelCPUExpertBackend:
         output_ready = torch_npu.npu.ExternalEvent()
         if not output_ready.npu_event:
             raise RuntimeError("CPU completion requires value-based ExternalEvent support")
-        submitted_event = None
-        context = self._host_transfer.context(hidden_states)
+        context = self._host_transfer.context()
         input_published_event = torch.npu.Event()
         # 输入及路由就绪后记录事件，通信流等此事件才开始拷贝。
         # with 切换后续设备操作的入队流，本身不会新建 Python 线程。
@@ -407,33 +392,17 @@ class KtKernelCPUExpertBackend:
             # planner masks pinned routes and queues DMA before compute submit;
             # neither the input producer nor submit worker waits for that DMA.
             result = poll_submission.record_submission(
-                self, hidden_states, cpu_stream, output_ready,
-                before_submit=context.prepare)
-            if result is None:
-                result = self._wrapper.get_forward_output_buffers(hidden_states)[0]
+                self, hidden_states, output_ready, context)
             # Join the captured submission branch for graph validity. CPU
             # completion only signals readiness; the compute-stream combine
             # kernel reads the mapped host result directly.
             cpu_stream.record_event(input_published_event)
         task = _KtKernelGraphExpertTask(
-            self, hidden_states, stream, output_ready, result, inputs_ready,
-            cpu_stream=None,
-            submitted_event=submitted_event,
+            self, hidden_states, stream, output_ready, result, inputs_ready, context,
             input_published_event=input_published_event)
-        task._host_context = context
         self._in_flight = task
         self._graph_tasks.append(task)
         return task
-
-    def _pinned_route_buffers(self, hidden_states: torch.Tensor):
-        """Mutable routing buffers filled by this replay's input D2H."""
-        from kt_kernel.experts_base import KExpertsCPUBuffer
-
-        flat = hidden_states.view(-1, hidden_states.shape[-1])
-        _, ids, _, weights, _, _, _ = KExpertsCPUBuffer.get_buffer(
-            flat, self.config.top_k)
-        slot = self.config.layer_idx % KExpertsCPUBuffer.buffer_depth
-        return ids[slot], weights[slot]
 
     def _pin_graph_batch_size(self, hidden_states: torch.Tensor) -> None:
         """Register this batch size so its pinned buffers are never freed.

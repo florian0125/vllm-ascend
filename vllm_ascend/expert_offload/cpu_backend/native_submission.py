@@ -36,21 +36,22 @@ class NativePollWorker:
         self._dma_capture_directory = None
         self._dma_clock = None
         self.channels = []
-        self.prefetch_sites = {}
         self._closed = False
         self._close_lock = threading.Lock()
         atexit.register(self.close)
         _LOG.info("MoE native dispatch: C++ expert planning, DMA and CPU computation")
 
     def _register_dma_layer(self, transfer):
-        manager = transfer.worker.manager
+        if not transfer.layer.log2phy.is_contiguous():
+            raise ValueError("Native DMA requires a contiguous device slot mapping")
+        manager = transfer.manager
         plan = getattr(manager, "_prepared_expert_h2d", {}).get(transfer.layer_idx)
         if plan is None:
             raise RuntimeError("Native DMA requires prepared physical expert buffers")
         if self._dma_stream is None:
-            self.engine.configure_dma(transfer.native_dma_cpu, int(transfer.worker.stream.npu_stream))
-            self._dma_stream = transfer.worker.stream
-        elif int(self._dma_stream.npu_stream) != int(transfer.worker.stream.npu_stream):
+            self.engine.configure_dma(transfer.native_dma_cpu, int(manager._expert_dma_stream.npu_stream))
+            self._dma_stream = manager._expert_dma_stream
+        elif int(self._dma_stream.npu_stream) != int(manager._expert_dma_stream.npu_stream):
             raise RuntimeError("A native dispatcher must use one shared weight DMA stream")
         key = (id(manager), transfer.layer_idx)
         cached = self._dma_layers.get(key)
@@ -67,10 +68,9 @@ class NativePollWorker:
                 raise RuntimeError("Close native DMA before replacing expert buffers")
         return index
 
-    def register(self, backend, hidden, stream, ready, hostflag, before_submit=None):
+    def register(self, backend, hidden, ready, hostflag, context):
         from kt_kernel.experts_base import KExpertsCPUBuffer
 
-        context = getattr(before_submit, "__self__", None)
         if context is None or context.transfer.native_planner is None:
             raise RuntimeError("Native dispatch requires a registered native host admission context")
         wrapper = backend._wrapper
@@ -98,7 +98,7 @@ class NativePollWorker:
                                         inputs.data_ptr(), result.data_ptr(), False)
         # Owners remain alive until graphs have retired and native threads joined.
         dma_layer = self._register_dma_layer(context.transfer)
-        manager = context.transfer.worker.manager
+        manager = context.transfer.manager
         plan = self._dma_layers[(id(manager), context.transfer.layer_idx)][1]
         sources, _, _, _, _ = plan.native_dma_table()
         fields = {field[3]: source for field, source in zip(plan.fields, sources)}
@@ -123,7 +123,6 @@ class NativePollWorker:
         dma_layer = self._register_dma_layer(site.transfer)
         index = len(self.channels)
         self.channels.append((None, None, site.ready, site.host_flag, site, None))
-        self.prefetch_sites[index] = site
         register = self.engine.add_prefetch_after if site.dependency is not None else self.engine.add_prefetch
         dependency = (site.dependency,) if site.dependency is not None else ()
         if getattr(site, "demand_generation", None) is not None:

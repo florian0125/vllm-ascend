@@ -157,10 +157,8 @@ Eager contexts retain their pinned buffers across asynchronous H2D. Draft/MTP
 layers registered after finalization use their manager ordinal for LRC/weight
 storage and their model layer index for CPUInfer.
 
-Python DMA worker initialization errors fail startup. If an accepted DMA
-request fails on the Python worker or native dispatcher, the worker process
-exits and leaves the failed request's weight event unsignalled. The service
-supervisor must replace the failed worker before forwarding requests again.
+The native dispatcher terminates the worker on a DMA failure with the
+failed weight event unsignalled.
 Shutdown drains live device work while poll, compute and DMA workers are alive,
 then retires DMA resources.
 

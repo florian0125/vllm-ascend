@@ -4,7 +4,7 @@ from fractions import Fraction
 
 import pytest
 
-from vllm_ascend.expert_offload.host_transfer_policy import HostTransferPolicy
+from tests.ut.expert_offload.reference_transfer_policy import HostTransferPolicy
 from vllm_ascend.expert_offload.cpu_moe_calibration import CpuMoeCosts
 
 native=pytest.importorskip('_vllm_ascend_lrc')

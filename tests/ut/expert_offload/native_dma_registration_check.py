@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import torch
 import _native_dispatch_fixture as fixture
 
-root=Path(sys.argv[1]);os.environ['KT_MOE_POLL_CPU']='62';os.environ['KT_MOE_COMPLETION_CPU']='63'
+root=Path(sys.argv[1]);poll,completion,dma_cpu=sorted(os.sched_getaffinity(0))[:3]
 class Stream:
  next=10
  def __init__(self,**kwargs):Stream.next+=1;self.npu_stream=Stream.next
@@ -26,29 +26,27 @@ class Buffers:
 module=types.ModuleType('kt_kernel.experts_base');module.KExpertsCPUBuffer=Buffers;sys.modules[module.__name__]=module
 spec=importlib.util.spec_from_file_location('tested_native_submission',root/'vllm_ascend/expert_offload/cpu_backend/native_submission.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-worker=module.NativePollWorker(0);dma=Stream();manager=NS(_prepared_expert_h2d={});owners=[]
+worker=module.NativePollWorker(0,poll,completion);manager=NS(_prepared_expert_h2d={},_expert_dma_stream=Stream());owners=[]
 class Plan:
  native_dma_live=False
  fields=[(None,None,None,name) for name in ('w13','w2','w13_weight_scale','w2_weight_scale')]
  def __init__(self):
   self.src=torch.arange(256,dtype=torch.int32).reshape(4,64);self.dst=torch.zeros((1,64),dtype=torch.int32)
  def native_dma_table(self):return [[x.data_ptr() for x in self.src]]*4,[[self.dst[0].data_ptr()]]*4,[256]*4,4,1
-class Context:
- def before_submit(self):pass
 try:
  for prefetch in (False,True):
   index=int(prefetch);plan=Plan();manager._prepared_expert_h2d[index]=plan
   from _vllm_ascend_lrc import NativeHostPlanner
   planner=NativeHostPlanner(4,1,index,2,3,1,None,[0.]*4)
   dest_mapping=torch.tensor([0,-1,-1,-1],dtype=torch.int32)
-  transfer=NS(worker=NS(manager=manager,stream=dma),layer_idx=index,layer=NS(log2phy=dest_mapping),native_dma_cpu=31,native_planner=planner)
-  context=Context();context.transfer=transfer;context.mapping=dest_mapping.clone();context.ready=Event()
+  transfer=NS(manager=manager,layer_idx=index,layer=NS(log2phy=dest_mapping),native_dma_cpu=dma_cpu,native_planner=planner)
+  context=NS();context.transfer=transfer;context.mapping=dest_mapping.clone();context.ready=Event()
   ids=torch.tensor([[index+2]],dtype=torch.int64);weights=torch.ones((1,1));flag=torch.zeros(1,dtype=torch.int32);done=Event();hidden=torch.zeros((1,8));task=fixture.task()
   if not prefetch:
    batches=torch.tensor([1],dtype=torch.int32)
    Buffers.get_buffer=staticmethod(lambda *args:([hidden],[ids],None,[weights],[hidden],[batches],None))
    backend=NS(config=NS(top_k=1,layer_idx=0),_wrapper=NS(max_deferred_experts_per_token=0,layer_idx=0,cpu_infer=1,moe=NS(weight_pointers=lambda:plan.native_dma_table()[0],forward_task=lambda *args:(fixture.entry(),fixture.address(task)))))
-   worker.register(backend,hidden,None,done,flag,context.before_submit)
+   worker.register(backend,hidden,done,flag,context)
    assert context.native_channel==0
   else:
    site=NS(transfer=transfer,ids=ids,weights=weights,mapping=context.mapping,ready=context.ready,host_flag=flag,dependency=0)

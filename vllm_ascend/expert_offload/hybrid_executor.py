@@ -247,10 +247,10 @@ def begin_hybrid_routes(
         return None
     # Draft/MTP layers may attach after manager finalization. They borrow the
     # same DMA worker but own a distinct policy and cache ordinal.
-    worker = getattr(transfer_manager, "_host_weight_worker", None)
-    if worker is not None and getattr(executor.backend, "_host_transfer", None) is None:
+    if (getattr(transfer_manager, "_expert_dma_stream", None) is not None
+            and getattr(executor.backend, "_host_transfer", None) is None):
         from vllm_ascend.expert_offload.host_transfer import HostExpertTransfer
-        executor.backend._host_transfer = HostExpertTransfer(transfer_manager, layer, executor.backend, worker)
+        executor.backend._host_transfer = HostExpertTransfer(transfer_manager, layer, executor.backend)
     backend_max_tokens = executor.backend.max_num_tokens
     if backend_max_tokens <= 0:
         raise ValueError(f"CPU expert backend max_num_tokens must be positive; got {backend_max_tokens}")

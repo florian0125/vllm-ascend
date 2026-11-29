@@ -30,7 +30,6 @@ definitions(D/'h2d_transfer.py',{'CopyDirection','H2DCopyTask','TorchCopyH2DTran
 module=types.ModuleType('vllm_ascend.expert_offload.h2d_transfer');module.H2DCopyTask=env['H2DCopyTask'];sys.modules[module.__name__]=module
 module=types.ModuleType('vllm_ascend.expert_offload.prepared_h2d');module.__package__='vllm_ascend.expert_offload';sys.modules[module.__name__]=module;exec(compile((D/'prepared_h2d.py').read_text(),str(D/'prepared_h2d.py'),'exec'),module.__dict__)
 plan_type=module.PreparedLayerH2D
-env['prepare_mapping_copy']=module.prepare_mapping_copy
 source=ast.parse((D/'expert_offload_manager.py').read_text());cls=next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name=='ExpertOffloadManager')
 names={'_finalize_offload','_assert_native_dma_reload_safe','_init_layer_scale_buffers','_copy_scale_assembled','_copy_scale_direct','_load_scale_shard','_get_h2d_transport','_cached_expert_h2d_view','_cached_expert_h2d_task','_expert_src_storage','_build_quant_attr_h2d_tasks','_build_expert_h2d_tasks','_build_prefill_h2d_tasks','_load_expert_weights_into_slots','_refresh_expert_fp32_scale','process_weights_after_loading','_synchronize_h2d'}
 if any(isinstance(n,ast.FunctionDef) and n.name=='_prepare_expert_h2d_layer' for n in cls.body):names.add('_prepare_expert_h2d_layer')
@@ -49,11 +48,8 @@ sys.modules[quant.__name__]=quant
 definitions(ROOT/'vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py',{'apply_mxfp4_weight_scale_layout'},quant.__dict__)
 layout=quant.apply_mxfp4_weight_scale_layout
 
-worker_cls=next(n for n in ast.parse((D/'host_transfer.py').read_text()).body if isinstance(n,ast.ClassDef) and n.name=='HostWeightWorker');process=next(n for n in worker_cls.body if isinstance(n,ast.FunctionDef) and n.name=='_process')
-exec(compile(ast.Module(body=[process],type_ignores=[]),str(D/'host_transfer.py'),'exec'),env)
-process=env['_process']
 sys.modules['_vllm_ascend_lrc']=NS(NativeHostPlanner=lambda *args:object())
-env['HostTransferPolicy']=lambda **kwargs:NS(**kwargs,cpu_unit=1,cpu_extra_unit=1,copy_unit=1,scores=[],npu_fixed_unit=0)
+env['planner_cost_units']=lambda config,costs:(1,1,1,0)
 definitions(D/'host_transfer.py',{'HostExpertTransfer'},env)
 Transfer=env['HostExpertTransfer']
 
@@ -102,11 +98,11 @@ class Tests(unittest.TestCase):
   plan.native_dma_live=False;f.prepare()
 
  def test_cold_hook_covers_initial_and_late_layers(self):
-  f=Fixture();m=f.manager;m.moe_layers=[f.layer];m.offload_config.cpu_moe=NS(balance_max_transfers=1);m.num_device_experts_for_layer=lambda i:2;m.cache_policy=None
-  Transfer(m,f.layer,NS(),NS());self.assertIs(m._prepared_expert_h2d[0].layer,f.layer)
+  f=Fixture();m=f.manager;m.moe_layers=[f.layer];m.offload_config.cpu_moe=NS(balance_max_transfers=1,startup_affinity=NS(dma_cpu=1));m.num_device_experts_for_layer=lambda i:2;m.cache_policy=None
+  Transfer(m,f.layer,NS());self.assertIs(m._prepared_expert_h2d[0].layer,f.layer)
   late=copy.deepcopy(f.layer);m.moe_layers.append(late)
   for buffers in (m.w13_weights_cpu,m.w2_weights_cpu,*m.scale_cpu_buffers.values()):buffers.append([t.clone() for t in buffers[0]])
-  Transfer(m,late,NS(),NS());self.assertIs(m._prepared_expert_h2d[1].layer,late)
+  Transfer(m,late,NS());self.assertIs(m._prepared_expert_h2d[1].layer,late)
  def test_actual_prefetch_callback_gate_order_and_cleanup(self):
   tree=ast.parse((D/'routed_experts.py').read_text());node=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='prepare_prefetch')
   outer=ast.parse('def make(mgr,layer,hidden_states):\n prefetch_started_early=False\n def placeholder(): pass\n return prepare_prefetch,lambda:prefetch_started_early\n').body[0];outer.body[1]=node
@@ -134,7 +130,7 @@ class Tests(unittest.TestCase):
   executor=NS(layer_idx=0,backend=NS(_host_transfer=object(),submit=submit))
   result=namespace['prepare'](executor,hidden_states=real_torch.zeros((1,4)),topk_ids=real_torch.tensor([[0,2]]),topk_weights=real_torch.ones((1,2)),log2phy=real_torch.tensor([0,-1,-1]),before_weight_wait=lambda t:events.append('prefetch'))
   self.assertEqual(events,['submit','prefetch','weight-wait']);self.assertIs(result.cpu_task,task)
- def test_worker_reaches_prepared_decode_and_pipelines(self):
+ def test_paging_submits_each_prepared_expert(self):
   for timed in (False,True):
    with self.subTest(timed=timed):
     f=Fixture();f.prepare();m=f.manager;events=[];plan=m._prepared_expert_h2d[0];build=plan.tasks
@@ -144,16 +140,12 @@ class Tests(unittest.TestCase):
     m._cached_expert_h2d_view=forbidden
     class Recording(Transport):
      def copy_batch(self,tasks,**kwargs):events.append(('mapping' if tasks[0].name=='log2phy' else 'copy',tasks[0].name));super().copy_batch(tasks,**kwargs)
-    m.h2d_transport=Recording();mapping=real_torch.zeros(3,dtype=real_torch.int32);expected=real_torch.tensor([1,-1,0],dtype=real_torch.int32)
-    class Mapping:
-     def copy_(self,src,**kwargs):events.append(('mapping',));mapping.copy_(src)
-    class Ready:
-     def record(self,stream):
-      assert real_torch.equal(mapping,expected);assert real_torch.all(f.layer.w13_weight[0]==13).item();assert real_torch.all(f.layer.w2_weight[1]==21).item();events.append(('ready',))
-    req=NS(transfer=NS(layer=f.layer,layer_idx=0),loads=[(0,2),(1,0)],mapping_host=expected,mapping_device=mapping,mapping_task=module.prepare_mapping_copy(expected,mapping),ready=Ready(),recorded=None,timing={} if timed else None)
-    process(NS(manager=m,stream=object()),req)
-    self.assertEqual([x[0] for x in events],['build','copy','build','copy','mapping','ready'])
-    if timed:self.assertEqual(len(req.timing['expert_submissions']),2)
+    m.h2d_transport=Recording()
+    timing={} if timed else None
+    m._load_expert_weights_into_slots(f.layer,0,[(0,2),(1,0)],timing=timing)
+    self.assertEqual([x[0] for x in events],['build','copy','build','copy'])
+    self.assertTrue((f.layer.w13_weight[0]==13).all() and (f.layer.w2_weight[1]==21).all())
+    if timed:self.assertEqual(len(timing['expert_submissions']),2)
  def test_prefill_uses_pool_and_never_decode_cache(self):
   f=Fixture();f.prepare();m=f.manager;plan=m._prepared_expert_h2d[0]
   plan.tasks=lambda *_: (_ for _ in ()).throw(AssertionError('prefill used decode plan'))
@@ -200,11 +192,6 @@ class Tests(unittest.TestCase):
  def test_packed_source_mutation_requires_safe_rebuild(self):
   f=Fixture(cast=True);f.prepare();f.manager.scale_cpu_buffers['scale'][0][0].add_(1)
   with self.assertRaisesRegex(RuntimeError,'drain DMA'):f.manager._build_expert_h2d_tasks(f.layer,0,0,0)
- def test_mapping_storage_copy_is_live_and_offset_safe(self):
-  source=real_torch.arange(12,dtype=real_torch.int32)[2:5];owner=real_torch.full((10,),-1,dtype=real_torch.int32);destination=owner[4:7]
-  task=module.prepare_mapping_copy(source,destination)
-  for value in [2,7]:
-   source.fill_(value);Transport().copy_batch([task]);self.assertTrue(real_torch.equal(source,destination));self.assertEqual(int(owner[:4].sum()),-4);self.assertEqual(int(owner[7:].sum()),-3)
  def test_derived_scale_matches_two_stage_cast(self):
   f=Fixture();m=f.manager;m.scale_cpu_buffers={'w13_weight_scale':m.scale_cpu_buffers['scale']};f.layer.w13_weight_scale=real_torch.zeros((2,2,2),dtype=real_torch.uint8);f.layer.w13_weight_scale_fp32=real_torch.zeros((2,2,2),dtype=real_torch.float32)
   m.scale_cpu_buffers['w13_weight_scale'][0][1].fill_(3.75);f.prepare();self.assertTrue(m._prepared_expert_h2d[0].provides_fp32_scale)
@@ -295,7 +282,7 @@ class Tests(unittest.TestCase):
    source=f.manager.scale_cpu_buffers[name][0][0];self.assertTrue(source.is_contiguous());self.assertTrue(real_torch.equal(source,value))
 
 if __name__=='__main__':
- suite=unittest.TestSuite(Tests(name) for name in ('test_worker_reaches_prepared_decode_and_pipelines','test_prefill_uses_pool_and_never_decode_cache')) if os.environ.get('H2D_REVIEW_OLD')=='1' else unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+ suite=unittest.TestSuite(Tests(name) for name in ('test_paging_submits_each_prepared_expert','test_prefill_uses_pool_and_never_decode_cache')) if os.environ.get('H2D_REVIEW_OLD')=='1' else unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
  assert 'torch_npu' not in sys.modules, 'Unexpected NPU backend autoload'
  result=unittest.TextTestRunner(verbosity=2).run(suite)
  print(json.dumps({'tests':result.testsRun,'failures':len(result.failures),'errors':len(result.errors),'NPU_runtime_initialized':False}))

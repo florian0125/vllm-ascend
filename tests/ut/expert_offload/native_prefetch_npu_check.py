@@ -7,6 +7,8 @@ from _vllm_ascend_lrc import NativeCpuDispatcher, NativeHostPlanner, Policy
 torch.npu.set_device(0)
 stream = torch_npu.npu.SyncLaunchStream(device=0)
 engine = NativeCpuDispatcher(fixture.api(), int(stream.npu_stream), int(stream.npu_stream), 62, 63)
+dma = torch_npu.npu.SyncLaunchStream(device=0)
+engine.configure_dma(31, int(dma.npu_stream))
 owners = []
 
 
@@ -64,13 +66,16 @@ try:
     device_mapping = torch.tensor([0, -1, -1, -1], dtype=torch.int32, device='npu')
     source_mapping = device_mapping.clone()
     source_ids = torch.tensor([[2]], dtype=torch.int32, device='npu')
-    source_weights = torch.tensor([37.], dtype=torch.float32, pin_memory=True)
+    source_weights = torch.tensor([35., 36., 37., 38.], dtype=torch.float32, pin_memory=True)
     device_weights = torch.zeros(1, device='npu')
     observed = torch.zeros(1, device='npu')
     state = Policy(1, 4, 32, .9, 1., .5, .3, .01, False)
     load_planner = NativeHostPlanner(4, 1, 0, 0, 1, 0, state, [0.] * 4)
     channel = engine.add_prefetch(dh.data_ptr(), ids.data_ptr(), weights.data_ptr(), mapping.data_ptr(),
                                    int(done.npu_event), 1, 1, 0, 4, 4, 1, load_planner)
+    layer = engine.add_dma_layer([[source_weights[i].data_ptr() for i in range(4)]],
+                                 [[device_weights.data_ptr()]], [source_weights.element_size()], 4, 1)
+    engine.bind_dma_channel(channel, layer, device_mapping.data_ptr(), mapping.numel() * mapping.element_size())
     torch.npu.synchronize()
     dma_graph = torch.npu.NPUGraph()
     with torch.npu.graph(dma_graph):
@@ -85,12 +90,6 @@ try:
         observed.copy_(device_weights + device_mapping[2].float())
     for generation in range(1, 6):
         dma_graph.replay()
-        index, loads = engine.next_weight()
-        assert index == channel and loads == [(0, 2)]
-        with torch.npu.stream(stream):
-            device_weights.copy_(source_weights, non_blocking=True)
-            device_mapping.copy_(mapping, non_blocking=True)
-            done.record(stream)
         torch.npu.synchronize()
         assert observed.item() == 37.
         assert device_mapping.cpu().tolist() == [-1, -1, 0, -1]

@@ -1767,11 +1767,8 @@ class CpuMoeConfig:
         # Initial minimax model in microseconds; tune from per-layer measurements.
         "balance_max_transfers": 32,
         "balance_cpu_expert_us": 70.0,
-        "balance_cpu_extra_route_us": 10.0,
         "balance_copy_us": 450.0,
-        "balance_npu_route_us": 2.0,
         "balance_npu_fixed_us": 0.0,
-        "balance_min_gain_us": 20.0,
     }
 
     def __init__(self, user_config: dict | None = None):
@@ -1828,7 +1825,7 @@ class CpuMoeConfig:
         limit = self.config["balance_max_transfers"]
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 32:
             raise ValueError("cpu_moe.balance_max_transfers must be an integer in [1,32]")
-        for key in ("balance_cpu_expert_us", "balance_cpu_extra_route_us", "balance_copy_us", "balance_npu_route_us", "balance_npu_fixed_us", "balance_min_gain_us"):
+        for key in ("balance_cpu_expert_us", "balance_copy_us", "balance_npu_fixed_us"):
             value = self.config[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf"):
                 raise ValueError(f"cpu_moe.{key} must be finite and nonnegative")
@@ -1866,10 +1863,7 @@ class ExpertOffloadConfig:
         "num_device_layers": 2,
         "expert_map_path": None,
         "cache_policy_enabled": False,
-        # Eviction flavor when cache_policy_enabled: "lrc" (hotness = recent
-        # freq + EMA + router - age) or "lru" (classic recency-only, heat =
-        # last-used step). Only affects which device policy the hybrid stack
-        # attaches; both run inside the same fused Triton kernel.
+        # Explicit LRC remains accepted for existing configurations.
         "cache_policy_type": "lrc",
         "cache_recent_window": 32,
         "cache_ema_beta": 0.9,
@@ -2051,8 +2045,8 @@ class ExpertOffloadConfig:
             raise TypeError("cache_policy_enabled must be a boolean")
         if not isinstance(self.config["cache_policy_type"], str):
             raise TypeError("cache_policy_type must be a string")
-        if self.config["cache_policy_type"] not in ("lrc", "lru"):
-            raise ValueError("cache_policy_type must be 'lrc' or 'lru'")
+        if self.config["cache_policy_type"] != "lrc":
+            raise ValueError("cache_policy_type must be 'lrc'")
         if not isinstance(self.config["cache_recent_window"], int):
             raise TypeError("cache_recent_window must be an integer")
         if self.config["cache_recent_window"] < 1:

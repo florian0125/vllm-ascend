@@ -296,6 +296,8 @@ class NativeCpuDispatcher {
     return uint64_t(t.tv_sec) * 1000000000ULL + t.tv_nsec;
   }
   void queue_weight(unsigned index, std::vector<std::pair<Id, Id>> loads, uint64_t task) {
+    if (!native_dma_.load(std::memory_order_acquire))
+      throw std::runtime_error("Expert transfer requires a configured native DMA worker");
     { std::lock_guard<std::mutex> l(weight_mutex_);
       weights_.push_back({{index, std::move(loads)}, task, clock_ns(CLOCK_MONOTONIC)}); }
     weight_cv_.notify_one();
@@ -604,22 +606,6 @@ class NativeCpuDispatcher {
   }
   std::pair<uint64_t, uint64_t> demand_stats() const { return {demand_calls_.load(), demand_loads_.load()}; }
   std::pair<uint64_t, uint64_t> prefetch_stats() const { return {prefetched_.load(), prefetch_loads_.load()}; }
-  WeightJob next_weight() {
-    if (native_dma_.load()) throw std::runtime_error("Python DMA consumer disabled in native DMA mode");
-    std::unique_lock<std::mutex> l(weight_mutex_);
-    weight_cv_.wait(l, [&] { return !weights_.empty() || !alive_.load(); });
-    if (weights_.empty()) return {kMaxChannels, {}};
-    auto item = std::move(weights_.front()); weights_.pop_front(); return std::move(item.job);
-  }
-  std::tuple<unsigned, std::vector<std::pair<Id, Id>>, uint64_t, uint64_t, uint64_t, uint64_t> next_weight_details() {
-    if (native_dma_.load()) throw std::runtime_error("Python DMA consumer disabled in native DMA mode");
-    std::unique_lock<std::mutex> l(weight_mutex_);
-    weight_cv_.wait(l, [&] { return !weights_.empty() || !alive_.load(); });
-    if (weights_.empty()) return {kMaxChannels, {}, 0, 0, 0, 0};
-    auto item = std::move(weights_.front()); weights_.pop_front();
-    return {item.job.first, std::move(item.job.second), item.task, item.enqueued_ns,
-            clock_ns(CLOCK_MONOTONIC), clock_ns(CLOCK_THREAD_CPUTIME_ID)};
-  }
   void close() {
     std::lock_guard<std::mutex> close_lock(close_mutex_);
     if (closed_) return;

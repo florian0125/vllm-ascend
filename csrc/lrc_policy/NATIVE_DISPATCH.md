@@ -76,7 +76,7 @@ each candidate transfer count. The fixed NPU estimate applies once per layer,
 including the no-transfer baseline. The default is zero for backward compatibility; the
 measured setup explicitly uses 200 us. LRC chooses eligible eviction victims,
 while route frequency chooses which missing experts are worth moving to NPU.
-Python and native planning share the same integer-scaled cost comparison and
+The Python test reference and native planner share the same integer-scaled cost comparison and
 prefer fewer transfers when costs tie.
 
 ## Build and configuration
@@ -91,11 +91,11 @@ Install this extension from source:
 
 ```sh
 python -m pip install -e ./csrc/lrc_policy --no-build-isolation --no-deps
-# Required additionally when native expert prefetch is enabled:
+# Required for eager CPU MoE and for native prefetch:
 (cd csrc/lrc_policy && python setup_npu_wait.py build_ext --inplace)
 ```
 
-The optional prefetch bridge links Torch NPU and CANN; the CPU-only LRC build
+The value-wait bridge links Torch NPU and CANN; the CPU-only LRC build
 remains independent of those libraries. Build it in the same Python/Torch NPU
 environment as the service. Third-party kt-kernel sources and binaries are not
 vendor-copied here: its versioned API exports above remain a prerequisite.
@@ -111,7 +111,7 @@ eager execution and all captured shapes, and protected by a state mutex.
 Choose CPUs from the actual NPU/NUMA topology. `KT_MOE_POLL_CPU` controls the
 native input/planning thread; `KT_MOE_COMPLETION_CPU` controls the native
 completion thread. `cpu_moe.native_dispatch_dma_cpu` controls weight DMA;
-its default uses the completion CPU. All must be outside the computation
+startup affinity selects its DMA core by default. All must be outside the computation
 workers' physical cores, including SMT siblings. The verified 153 setup uses
 compute 32–61, poll 62, completion 63 and DMA 31 (SMT sibling 95, outside
 compute/communication physical cores). The DMA thread explicitly binds its
@@ -121,7 +121,7 @@ the OS still enforces cgroup/cpuset constraints.
 ## Validation
 
 `test_native_submission.py` compares repeated native plans against the
-reference for all three admission policies, with and without seeded LRC,
+reference with and without seeded LRC,
 and checks in-place route conservation for 32/64-bit IDs and mappings.
 
 `native_dispatch_fixture.cpp` and `native_dispatch_npu_check.py` provide a small

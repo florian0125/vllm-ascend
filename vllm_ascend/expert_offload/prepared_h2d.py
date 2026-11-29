@@ -29,18 +29,6 @@ def _storage_view(tensor, offset, nbytes):
     return storage[offset:offset + nbytes]
 
 
-def prepare_mapping_copy(source, destination):
-    """Cache a live contiguous mapping copy; the CPU planner edits its bytes."""
-    if (source.dtype != destination.dtype or source.shape != destination.shape
-            or not source.is_contiguous() or not destination.is_contiguous()):
-        raise ValueError("Native mapping DMA requires equal contiguous tensor layouts")
-    nbytes = source.numel() * source.element_size()
-    return H2DCopyTask(
-        _storage_view(source, source.storage_offset() * source.element_size(), nbytes),
-        _storage_view(destination, destination.storage_offset() * destination.element_size(), nbytes),
-        nbytes, name="log2phy")
-
-
 class _PreparedQuantField:
     def __init__(self, allocate, sources, target, owners):
         self.originals = tuple(sources)

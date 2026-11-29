@@ -58,8 +58,7 @@ try:
  assert fixture.wait_value_holding_gil(addr(demand[6]),1)
  assert fixture.wait_value_holding_gil(addr(demand[7]),1)
  assert engine.dma_stats()==(2,2,4)
- try:engine.next_weight();raise AssertionError('Python stole a native DMA job')
- except RuntimeError as e:assert 'disabled' in str(e)
+ assert not hasattr(engine, "next_weight")
  # Invalid pointer/table is rejected on cold registration before any submission.
  for args in (([[0]*4],[[1]],[64],4,1),([[1]*4],[[1]],[0],4,1),([],[],[],4,1)):
   try:engine.add_dma_layer(*args);raise AssertionError('bad table accepted')

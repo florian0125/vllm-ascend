@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import random
 import pytest
-from vllm_ascend.expert_offload.host_transfer_policy import HostTransferPolicy
+from tests.ut.expert_offload.reference_transfer_policy import HostTransferPolicy
 native=pytest.importorskip('_vllm_ascend_lrc')
 
 

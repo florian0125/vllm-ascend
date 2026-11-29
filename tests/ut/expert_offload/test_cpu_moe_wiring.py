@@ -70,6 +70,12 @@ def test_only_cpu_moe_configuration_selects_hybrid(offload_config_class):
         offload_config_class({**ordinary, "native_expert_dma": True})
 
 
+def test_only_lrc_can_be_selected(offload_config_class):
+    assert offload_config_class({"cache_policy_type": "lrc"}).cache_policy_type == "lrc"
+    with pytest.raises(ValueError, match="cache_policy_type"):
+        offload_config_class({"cache_policy_type": "lru"})
+
+
 def test_cpu_config_disabled_by_default(cpu_config_class):
     cfg = cpu_config_class()
     assert not cfg.enabled
@@ -84,6 +90,9 @@ def test_cpu_config_disabled_by_default(cpu_config_class):
     ("weight_format", "gguf"),
     ("native_dispatch", False),
     ("transfer_policy", "load_balance"),
+    ("balance_min_gain_us", 20),
+    ("balance_npu_route_us", 2),
+    ("balance_cpu_extra_route_us", 10),
     ("transfer_scheduler", "cpu"),
 ])
 def test_cpu_moe_rejects_retired_options(cpu_config_class, key, value):

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from vllm_ascend.expert_offload import cpu_moe_calibration as calibration
-from vllm_ascend.expert_offload.host_transfer_policy import HostTransferPolicy
+from tests.ut.expert_offload.reference_transfer_policy import HostTransferPolicy
 
 
 def test_cpu_microbenchmark_runs_single_and_repeated_routes(monkeypatch):

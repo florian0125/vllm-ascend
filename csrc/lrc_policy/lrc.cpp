@@ -394,8 +394,6 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
       .def("add_prefetch_after", &NativeCpuDispatcher::add_prefetch_after)
       .def("add_prefetch_for_generation", &NativeCpuDispatcher::add_prefetch_for_generation)
       .def("prefetch_stats", &NativeCpuDispatcher::prefetch_stats)
-      .def("next_weight", &NativeCpuDispatcher::next_weight, py::call_guard<py::gil_scoped_release>())
-      .def("next_weight_details", &NativeCpuDispatcher::next_weight_details, py::call_guard<py::gil_scoped_release>())
       .def("stats", &NativeCpuDispatcher::stats)
       .def("close", &NativeCpuDispatcher::close, py::call_guard<py::gil_scoped_release>());
 #endif
