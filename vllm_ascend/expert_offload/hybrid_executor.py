@@ -245,8 +245,7 @@ def begin_hybrid_routes(
 
     if is_forward_context_available() and getattr(get_forward_context(), "in_profile_run", False):
         return None
-    # Draft/MTP layers may attach after manager finalization. They borrow the
-    # same DMA worker but own a distinct policy and cache ordinal.
+    # A later transfer attachment shares measured costs but owns its layer policy.
     if (getattr(transfer_manager, "_expert_dma_stream", None) is not None
             and getattr(executor.backend, "_host_transfer", None) is None):
         from vllm_ascend.expert_offload.host_transfer import HostExpertTransfer

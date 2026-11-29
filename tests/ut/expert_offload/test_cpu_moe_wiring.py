@@ -93,6 +93,8 @@ def test_cpu_config_disabled_by_default(cpu_config_class):
     ("balance_min_gain_us", 20),
     ("balance_npu_route_us", 2),
     ("balance_cpu_extra_route_us", 10),
+    ("balance_cpu_expert_us", 70),
+    ("balance_copy_us", 450),
     ("transfer_scheduler", "cpu"),
 ])
 def test_cpu_moe_rejects_retired_options(cpu_config_class, key, value):

@@ -49,6 +49,7 @@ definitions(ROOT/'vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py',{'apply_m
 layout=quant.apply_mxfp4_weight_scale_layout
 
 sys.modules['_vllm_ascend_lrc']=NS(NativeHostPlanner=lambda *args:object())
+env['calibrated_layer_costs']=lambda *args:object()
 env['planner_cost_units']=lambda config,costs:(1,1,1,0)
 definitions(D/'host_transfer.py',{'HostExpertTransfer'},env)
 Transfer=env['HostExpertTransfer']
@@ -99,6 +100,7 @@ class Tests(unittest.TestCase):
 
  def test_cold_hook_covers_initial_and_late_layers(self):
   f=Fixture();m=f.manager;m.moe_layers=[f.layer];m.offload_config.cpu_moe=NS(balance_max_transfers=1,startup_affinity=NS(dma_cpu=1));m.num_device_experts_for_layer=lambda i:2;m.cache_policy=None
+  m._cpu_moe_costs={};m._expert_dma_stream=object();f.layer.log2phy=real_torch.tensor([0,1,-1])
   Transfer(m,f.layer,NS());self.assertIs(m._prepared_expert_h2d[0].layer,f.layer)
   late=copy.deepcopy(f.layer);m.moe_layers.append(late)
   for buffers in (m.w13_weights_cpu,m.w2_weights_cpu,*m.scale_cpu_buffers.values()):buffers.append([t.clone() for t in buffers[0]])

@@ -153,9 +153,11 @@ Each captured site owns a distinct pinned mapping and weight event. Its reset,
 input D2H, sequence publication, and external waits are graph nodes, replayed
 for each invocation. CPU planning executes on each observed sequence, never
 once at capture time. Site objects remain owned by the backend's graph tasks.
-Eager contexts retain their pinned buffers across asynchronous H2D. Draft/MTP
-layers registered after finalization use their manager ordinal for LRC/weight
-storage and their model layer index for CPUInfer.
+Eager contexts retain their pinned buffers across asynchronous H2D. Every
+CPU MoE planner takes measured CPU and H2D costs from its worker's calibration
+cache. Eager warmup measures new geometries before graph capture. DeepSeek V4
+DSpark layers named `mtp.*` bypass expert offload and use the draft model's
+existing execution path.
 
 The native dispatcher terminates the worker on a DMA failure with the
 failed weight event unsignalled.

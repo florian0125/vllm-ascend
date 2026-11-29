@@ -1766,8 +1766,6 @@ class CpuMoeConfig:
         "host_weight_numa_node": None,
         # Initial minimax model in microseconds; tune from per-layer measurements.
         "balance_max_transfers": 32,
-        "balance_cpu_expert_us": 70.0,
-        "balance_copy_us": 450.0,
         "balance_npu_fixed_us": 0.0,
     }
 
@@ -1825,12 +1823,9 @@ class CpuMoeConfig:
         limit = self.config["balance_max_transfers"]
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 32:
             raise ValueError("cpu_moe.balance_max_transfers must be an integer in [1,32]")
-        for key in ("balance_cpu_expert_us", "balance_copy_us", "balance_npu_fixed_us"):
-            value = self.config[key]
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf"):
-                raise ValueError(f"cpu_moe.{key} must be finite and nonnegative")
-        if self.config["balance_cpu_expert_us"] == 0 or self.config["balance_copy_us"] == 0:
-            raise ValueError("CPU expert and copy costs must be positive")
+        fixed = self.config["balance_npu_fixed_us"]
+        if isinstance(fixed, bool) or not isinstance(fixed, (int, float)) or not 0 <= fixed < float("inf"):
+            raise ValueError("cpu_moe.balance_npu_fixed_us must be finite and nonnegative")
         for key in ("cpuinfer_threads", "threadpool_count", "max_num_tokens"):
             value = self.config[key]
             if key == "cpuinfer_threads" and value is None:

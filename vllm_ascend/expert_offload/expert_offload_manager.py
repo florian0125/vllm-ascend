@@ -164,6 +164,7 @@ class ExpertOffloadManager:
         self._host_hybrid_enabled = cpu.enabled
         self._native_dma_worker = None
         self._expert_dma_stream = None
+        self._cpu_moe_costs = {}
         # Honor the requested prefetch setting. Host demand admission joins
         # the target's prefetch event before reading residency or publishing
         # its input-ready flag; C++ LRC serializes shared policy accesses.
@@ -3439,6 +3440,7 @@ class ExpertOffloadManager:
         if getattr(self, "_expert_dma_stream", None) is not None:
             self._synchronize_h2d(self._expert_dma_stream)
             self._expert_dma_stream = None
+            self._cpu_moe_costs.clear()
         transport = getattr(self, "h2d_transport", None)
         if transport is not None:
             transport.synchronize(self.load_stream)

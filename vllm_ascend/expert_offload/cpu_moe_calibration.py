@@ -1,5 +1,6 @@
 """Startup microbenchmarks for the shared-NZ CPU MoE cost model."""
 
+import logging
 from dataclasses import dataclass
 from statistics import median
 from time import perf_counter_ns
@@ -8,6 +9,7 @@ import torch
 
 from .h2d_transfer import H2DCopyTask
 
+_LOG = logging.getLogger(__name__)
 _SAMPLES = 9
 _SOURCE_EXPERTS = 8
 
@@ -94,3 +96,25 @@ def calibrate_cpu_moe(backend, plan, transport, stream, device):
     first, repeated = _measure_cpu(backend, expert_count)
     copy = _measure_copy(plan, transport, stream, device, expert_count)
     return CpuMoeCosts(first, repeated, copy)
+
+
+def calibrated_layer_costs(cache, backend, plan, transport, stream, device):
+    """Measure once per worker and expert geometry, including later attachments."""
+    config = backend.config
+    key = (device, config.hidden_size, config.intermediate_size, config.top_k,
+           tuple((name, sizes[0]) for _, _, sizes, name in plan.fields))
+    if key in cache:
+        return cache[key]
+
+    from .cpu_backend.kt_kernel_backend import _graph_capture_active
+    if _graph_capture_active():
+        raise RuntimeError(f"Warm up CPU MoE layer {config.layer_idx} before graph capture to measure its expert costs")
+    costs = calibrate_cpu_moe(backend, plan, transport, stream, device)
+    cache[key] = costs
+    _LOG.info(
+        "CPU MoE cost calibration for layer %s: one expert=%.3f us, "
+        "one expert/two tokens=%.3f us, additional route=%.3f us, one H2D expert=%.3f us",
+        config.layer_idx, costs.first_route_ns / 1000, costs.two_routes_ns / 1000,
+        costs.extra_route_ns / 1000, costs.copy_expert_ns / 1000,
+    )
+    return costs

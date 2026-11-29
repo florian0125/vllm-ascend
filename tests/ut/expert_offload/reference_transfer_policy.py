@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from vllm_ascend.expert_offload.host_transfer_policy import planner_cost_units
 
@@ -23,6 +24,10 @@ class HostTransferPolicy:
         self.experts, self.slots = experts, slots
         self.config, self.lrc, self.layer_idx = config, lrc, layer_idx
         self.scores = [0.0] * experts
+        if costs is None:
+            first = round(config.balance_cpu_expert_us * 1000)
+            costs = SimpleNamespace(first_route_ns=first, extra_route_ns=first,
+                                    copy_expert_ns=round(config.balance_copy_us * 1000))
         self.cpu_unit, self.cpu_extra_unit, self.copy_unit, self.npu_fixed_unit = planner_cost_units(config, costs)
 
     def plan(self, ids, weights, mapping):
