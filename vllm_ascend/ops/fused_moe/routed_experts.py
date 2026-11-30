@@ -25,6 +25,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
@@ -490,6 +491,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.enable_multi_card = False
         if "mtp" in self.layer_name.split(".") or self.quant_type == QuantType.NONE:
             return
+        if cfg.cpu_moe.enabled and (
+            self.activation != MoEActivation.SILU
+            or self.moe_config.swiglu_limit != 10.0
+            or self.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                f"CPU MoE layer {self.layer_name!r} requires SwiGLU with clamp=10 "
+                "and route weighting on the expert output"
+            )
         mgr = ExpertOffloadManager.get_instance() if cfg.expert_offload else None
         layer_idx = len(mgr.moe_layers) if mgr is not None else 0
         self.enable_expert_offload, _, capacity = init_expert_offload_config(
@@ -767,10 +777,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if "mtp" not in prefix.split(".") and get_ascend_config().expert_offload_config.cpu_moe.enabled:
             scheme = getattr(method, "quant_method", None)
             quant_type = getattr(scheme, "quant_type", QuantType.NONE)
-            if quant_type not in (QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP):
+            model_type = get_current_vllm_config().model_config.hf_text_config.model_type
+            if model_type != "deepseek_v4" or quant_type != QuantType.W4A8MXFP:
                 quant_name = getattr(quant_type, "name", quant_type)
                 raise ValueError(
-                    f"CPU MoE requires MXFP4 routed expert weights, but layer {prefix!r} uses {quant_name}"
+                    "CPU MoE requires DeepSeek V4 with W4A8 MXFP4 routed experts, "
+                    f"but layer {prefix!r} uses model_type={model_type!r}, quant_type={quant_name}"
                 )
         return method
 

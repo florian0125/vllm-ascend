@@ -31,6 +31,41 @@ def validate_graph_token_capacity(
         )
 
 
+def validate_graph_channel_capacity(graph_count: int, manager) -> None:
+    """Budget registrations before graph capture starts."""
+    if not graph_count:
+        return
+
+    from _vllm_ascend_lrc import NATIVE_CPU_MAX_CHANNELS
+
+    from .cpu_backend.poll_submission import _GRAPH_SLOTS, _WORKER
+    from .native_prefetch import _MAX_SITES, native_prefetch_state
+
+    layers = manager.moe_layers
+    used = len(_WORKER.channels) if _WORKER is not None else 0
+    eager_demand = 0
+    prefetch_layers = 0
+    for index, layer in enumerate(layers):
+        backend = layer._hybrid_expert_executor.backend
+        if backend._poll_sequence_used + graph_count > _GRAPH_SLOTS:
+            raise ValueError(f"CPU MoE layer {index} exceeds {_GRAPH_SLOTS} demand graph sites")
+        eager_demand += backend._eager_submission is None
+        if index == 0 or not manager.offload_config.expert_prefetch_enabled:
+            continue
+        state = native_prefetch_state(layer)
+        if state is None or manager._gate_weights_npu[index] is None:
+            continue
+        if len(state.sites) + graph_count > _MAX_SITES:
+            raise ValueError(f"CPU MoE layer {index} exceeds {_MAX_SITES} prefetch sites")
+        prefetch_layers += 1
+    required = used + eager_demand + graph_count * (len(layers) + prefetch_layers)
+    if required > NATIVE_CPU_MAX_CHANNELS:
+        raise ValueError(
+            f"CPU MoE requires up to {required} dispatcher channels for {graph_count} graphs "
+            f"and warmup, exceeding {NATIVE_CPU_MAX_CHANNELS}. Reduce cudagraph_capture_sizes."
+        )
+
+
 def validate_requested_decode_capacity(max_num_tokens: int, vllm_config: VllmConfig, query_len: int) -> None:
     """Check the single-card MRV1 full-decode request before weight loading."""
     compilation = vllm_config.compilation_config

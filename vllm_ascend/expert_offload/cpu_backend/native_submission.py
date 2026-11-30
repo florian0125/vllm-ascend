@@ -90,8 +90,6 @@ class NativePollWorker:
         from kt_kernel import kt_kernel_ext
 
         wrapper = backend._wrapper
-        if wrapper.max_deferred_experts_per_token:
-            raise ValueError("Native dispatch does not support deferred CPU experts")
         if weights.dtype != torch.float32 or not ids.is_contiguous() or not context.mapping.is_contiguous():
             raise ValueError("Native dispatch requires contiguous IDs/mapping and float32 route weights")
         task = wrapper.moe.forward_task(batch.data_ptr(), ids.size(-1), ids.data_ptr(), weights.data_ptr(),

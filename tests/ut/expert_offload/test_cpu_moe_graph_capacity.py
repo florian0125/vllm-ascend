@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -5,6 +6,7 @@ from vllm.config import CUDAGraphMode
 
 from vllm_ascend.expert_offload.graph_capacity import (
     needs_eager_expert_loading,
+    validate_graph_channel_capacity,
     validate_graph_token_capacity,
     validate_requested_decode_capacity,
 )
@@ -61,3 +63,27 @@ def test_npu_only_decode_falls_back_on_resident_slot_overflow():
     assert needs_eager_expert_loading(manager, 32)
     manager._host_hybrid_enabled = True
     assert not needs_eager_expert_loading(manager, 32)
+
+
+def test_channel_capacity_accounts_for_prefetch_and_already_registered_sites(monkeypatch):
+    from vllm_ascend.expert_offload import native_prefetch
+    from vllm_ascend.expert_offload.cpu_backend import poll_submission
+
+    monkeypatch.setitem(sys.modules, "_vllm_ascend_lrc", SimpleNamespace(NATIVE_CPU_MAX_CHANNELS=4096))
+    monkeypatch.setattr(poll_submission, "_WORKER", SimpleNamespace(channels=[None] * 40))
+    monkeypatch.setattr(native_prefetch, "native_prefetch_state", lambda _: SimpleNamespace(sites=[]))
+    backend = SimpleNamespace(_poll_sequence_used=0, _eager_submission=object())
+    layers = [SimpleNamespace(_hybrid_expert_executor=SimpleNamespace(backend=backend)) for _ in range(40)]
+    manager = SimpleNamespace(
+        moe_layers=layers,
+        offload_config=SimpleNamespace(expert_prefetch_enabled=True),
+        _gate_weights_npu=[object()] * len(layers),
+    )
+
+    validate_graph_channel_capacity(51, manager)
+    with pytest.raises(ValueError, match="exceeding 4096"):
+        validate_graph_channel_capacity(52, manager)
+    with pytest.raises(ValueError, match="demand graph sites"):
+        validate_graph_channel_capacity(65, manager)
+    manager.offload_config.expert_prefetch_enabled = False
+    validate_graph_channel_capacity(52, manager)

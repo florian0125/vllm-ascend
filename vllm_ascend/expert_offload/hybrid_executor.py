@@ -307,37 +307,6 @@ def begin_hybrid_routes(
     )
 
 
-def maybe_prepare_hybrid_routes(
-    layer: torch.nn.Module,
-    *,
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    log2phy: torch.Tensor,
-    transfer_manager=None,
-    router_logits=None,
-    scoring_func="softmax",
-    e_score_correction_bias=None,
-    is_hash_routed=False,
-) -> HybridExpertPlan | None:
-    """Backward-compatible single-shot path: begin + immediate finish."""
-    prepared = begin_hybrid_routes(
-        layer,
-        hidden_states=hidden_states,
-        topk_ids=topk_ids,
-        topk_weights=topk_weights,
-        log2phy=log2phy,
-        transfer_manager=transfer_manager,
-        router_logits=router_logits,
-        scoring_func=scoring_func,
-        e_score_correction_bias=e_score_correction_bias,
-        is_hash_routed=is_hash_routed,
-    )
-    if prepared is None:
-        return None
-    return prepared.finish()
-
-
 def attach_hybrid_expert_executor(
     layer: torch.nn.Module,
     backend: CPUExpertBackend,
@@ -373,5 +342,4 @@ __all__ = [
     "attach_hybrid_expert_executor",
     "begin_hybrid_routes",
     "get_hybrid_expert_executor",
-    "maybe_prepare_hybrid_routes",
 ]

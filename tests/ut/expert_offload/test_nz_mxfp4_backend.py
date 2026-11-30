@@ -19,14 +19,9 @@ def test_nz_owner_is_forwarded_without_copy(monkeypatch):
     owner = object()
     calls = []
 
-    class Wrapper:
-
-        def load_weights(self, mapping):
-            assert mapping is None
-
     def factory(**kwargs):
         calls.append(kwargs)
-        return Wrapper()
+        return object()
 
     config = KtKernelBackendConfig(0, 3, 3, 256, 256)
     backend = KtKernelCPUExpertBackend(config, native_weights=owner, wrapper_factory=factory)

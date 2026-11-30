@@ -219,7 +219,10 @@ class NativeHostPlanner {
 };
 
 class NativeCpuDispatcher {
+public:
   static constexpr unsigned kMaxChannels = 4096;
+
+private:
   struct Channel {
     uint32_t* flag; uint32_t seen = 0;
     bool prefetch = false; Id prefetch_cap = 0;

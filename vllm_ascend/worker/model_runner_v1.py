@@ -168,7 +168,11 @@ from vllm_ascend.eplb.core.eplb_device_transfer_loader import D2DExpertWeightLoa
 from vllm_ascend.eplb.core.eplb_worker import EplbProcess
 from vllm_ascend.eplb.eplb_updator import EplbUpdator
 from vllm_ascend.expert_offload.decode_stats import get_decode_stats
-from vllm_ascend.expert_offload.graph_capacity import needs_eager_expert_loading, validate_graph_token_capacity
+from vllm_ascend.expert_offload.graph_capacity import (
+    needs_eager_expert_loading,
+    validate_graph_channel_capacity,
+    validate_graph_token_capacity,
+)
 from vllm_ascend.expert_offload.benchmark_counters import get_route_counters
 from vllm_ascend.expert_offload.expert_offload_manager import (
     get_expert_offload_manager,
@@ -6701,6 +6705,11 @@ class NPUModelRunner(GPUModelRunner):
 
     def capture_model(self) -> int:
         """Capture NPU graphs and return actual graph pool memory bytes consumed."""
+        if get_ascend_config().expert_offload_config.cpu_moe.enabled:
+            capture_descs = self.cudagraph_dispatcher.get_capture_descs()
+            validate_graph_channel_capacity(
+                sum(len(descs) for _, descs in capture_descs), self.offload_manager
+            )
         parent_module_name = _get_gpu_model_runner_module_name(self)
         self._engram_capture_active = True
         try:

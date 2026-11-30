@@ -216,7 +216,7 @@ class _KtKernelGraphExpertTask:
 def _default_wrapper_factory(native_weights, **kwargs: Any) -> Any:
     from kt_kernel.utils.nz_mxfp4 import NZMoEWrapper
 
-    return NZMoEWrapper(native_weights=native_weights, weight_path="", **kwargs)
+    return NZMoEWrapper(native_weights=native_weights, **kwargs)
 
 
 class KtKernelCPUExpertBackend:
@@ -249,18 +249,13 @@ class KtKernelCPUExpertBackend:
             num_experts_per_tok=config.top_k,
             hidden_size=config.hidden_size,
             moe_intermediate_size=config.intermediate_size,
-            gpu_experts_mask=None,
             cpuinfer_threads=config.cpuinfer_threads,
             threadpool_count=config.threadpool_count,
             chunked_prefill_size=config.max_num_tokens,
-            cpu_save=False,
-            max_deferred_experts_per_token=0,
             numa_nodes=(list(config.numa_nodes)
                         if config.numa_nodes is not None else None),
             compute_cpus=config.compute_cpus,
         )
-        # Shared NZ owners are indexed by logical expert ID.
-        self._wrapper.load_weights(None)
         self._host_transfer = None
         self._eager_submission = None
         from . import poll_submission

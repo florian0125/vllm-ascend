@@ -85,14 +85,14 @@ def test_finish_rejects_wrong_output_shape():
 def test_prepare_falls_back_on_backend_capacity_overflow():
     from vllm_ascend.expert_offload.hybrid_executor import (
         attach_hybrid_expert_executor,
-        maybe_prepare_hybrid_routes,
+        begin_hybrid_routes,
     )
 
     layer = torch.nn.Module()
     backend = _RecordingBackend(max_num_tokens=1)
     attach_hybrid_expert_executor(layer, backend, layer_idx=4)
 
-    plan = maybe_prepare_hybrid_routes(
+    plan = begin_hybrid_routes(
         layer,
         hidden_states=torch.randn(2, 8),
         topk_ids=torch.tensor([[0, 1], [1, 0]]),

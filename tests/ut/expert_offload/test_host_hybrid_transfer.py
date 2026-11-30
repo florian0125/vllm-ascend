@@ -224,7 +224,7 @@ def test_eager_submit_reuses_channel_and_only_publishes_active_rows(monkeypatch)
     backend = kt.KtKernelCPUExpertBackend.__new__(kt.KtKernelCPUExpertBackend)
     backend.config = SimpleNamespace(max_num_tokens=4, hidden_size=3, top_k=2, layer_idx=0)
     backend._in_flight = backend._eager_submission = None
-    backend._wrapper = SimpleNamespace(cpu_infer=1, max_deferred_experts_per_token=0,
+    backend._wrapper = SimpleNamespace(cpu_infer=1,
                                        moe=SimpleNamespace(weight_pointers=lambda: [1, 2, 3, 4],
                                                            forward_task=Mock(return_value=(2, 3))))
     backend._host_transfer = SimpleNamespace(layer_idx=0, native_planner=object(),

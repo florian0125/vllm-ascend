@@ -87,12 +87,15 @@ without the ARM worker's post-warmup process-wide binding.
 
 ### Shared NZ CPU weights
 
+CPU MoE requires DeepSeek V4 routed experts with W4A8 MXFP4 weights,
+SwiGLU clamp 10, and routing weights applied to expert outputs.
+Before capture, the worker also budgets native demand and prefetch channels.
+
 Use vLLM 0.30.0 and the matching kt-kernel build with `NZMOE` and the
 affinity preflight export above. `cpu_moe.enabled=true` attaches the shared
 NZ backend to every eligible MoE layer and requires one NUMA pool. Place the
 shared weight buffers and compute pool on the same NUMA node.
-Set `KT_MOE_MATCH_NPU_MXFP8=1` before loading the backend. The graph dispatcher
-uses the CPU backend's native ABI directly. The ARM shared NZ path was
+The graph dispatcher uses the CPU backend's native ABI directly. The ARM shared NZ path was
 verified on Ascend 950DT with CANN 9.2.1. On ARM, graph results are written
 into a 64 KiB-aligned, ACL-registered host buffer that the NPU reads directly.
 ARM eager execution also combines from registered host storage.

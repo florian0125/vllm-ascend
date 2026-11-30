@@ -377,6 +377,7 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
       .def("plan_prefetch", &NativeHostPlanner::plan_prefetch)
       .def("prepare_prefetch", &NativeHostPlanner::prepare_prefetch)
       .def("prepare", &NativeHostPlanner::prepare);
+  m.attr("NATIVE_CPU_MAX_CHANNELS") = NativeCpuDispatcher::kMaxChannels;
   py::class_<NativeCpuDispatcher>(m, "NativeCpuDispatcher")
       .def(py::init<py::object, uintptr_t, uintptr_t, int, int>())
       .def("configure_dma", &NativeCpuDispatcher::configure_dma)

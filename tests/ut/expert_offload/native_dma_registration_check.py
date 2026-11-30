@@ -45,7 +45,7 @@ try:
   if not prefetch:
    batches=torch.tensor([1],dtype=torch.int32)
    Buffers.get_buffer=staticmethod(lambda *args:([hidden],[ids],None,[weights],[hidden],[batches],None))
-   backend=NS(config=NS(top_k=1,layer_idx=0),_wrapper=NS(max_deferred_experts_per_token=0,layer_idx=0,cpu_infer=1,moe=NS(weight_pointers=lambda:plan.native_dma_table()[0],forward_task=lambda *args:(fixture.entry(),fixture.address(task)))))
+   backend=NS(config=NS(top_k=1,layer_idx=0),_wrapper=NS(layer_idx=0,cpu_infer=1,moe=NS(weight_pointers=lambda:plan.native_dma_table()[0],forward_task=lambda *args:(fixture.entry(),fixture.address(task)))))
    worker.register(backend,hidden,done,flag,context)
    assert context.native_channel==0
   else:
