@@ -614,7 +614,11 @@ private:
     if (closed_) return;
     alive_.store(false, std::memory_order_release);
     if (poll_.joinable()) poll_.join();
-    draining_.store(true, std::memory_order_release);
+    {
+      // Pair shutdown with both wait predicates before waking either consumer.
+      std::scoped_lock lock(completion_mutex_, weight_mutex_);
+      draining_.store(true, std::memory_order_release);
+    }
     completion_cv_.notify_all(); weight_cv_.notify_all();
     if (completion_.joinable()) completion_.join();
     if (dma_.joinable()) dma_.join();

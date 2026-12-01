@@ -1,6 +1,7 @@
 """Actual dispatcher with a test-only ACL DSO; run in an isolated process."""
 import ctypes
 import os
+import signal
 import numpy as np
 import _native_dispatch_fixture as fixture
 from _vllm_ascend_lrc import NativeCpuDispatcher, NativeHostPlanner, Policy
@@ -135,3 +136,15 @@ def check_mixed_cpu_dispatch():
 
 
 check_mixed_cpu_dispatch()
+
+
+# Exercise the transition into an empty queue wait while close joins both workers.
+# A missed notification hangs the subprocess, so bound its execution time.
+signal.alarm(30)
+try:
+    for _ in range(100):
+        idle = NativeCpuDispatcher(fixture.api(), 1, 2, poll_cpu, completion_cpu)
+        idle.configure_dma(dma_cpu, 3)
+        idle.close()
+finally:
+    signal.alarm(0)
