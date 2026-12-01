@@ -15,7 +15,6 @@
 #include <tuple>
 #include <unordered_set>
 #include <vector>
-#include "load_submit.h"
 
 namespace py = pybind11;
 using Id = int64_t;
@@ -138,139 +137,6 @@ class Policy {
     bool has_scores = !score_obj.is_none();
     auto scores = has_scores ? score_obj.cast<std::vector<std::vector<double>>>() : std::vector<std::vector<double>>{};
     return observe_values(idx, rows, scores, has_scores);
-  }
-
-  py::dict plan(Id idx, const py::array& ids, const py::object& scores_obj, py::array mapping, bool prefetch, Id cap,
-                bool measure) {
-    // No forcecast: mapping must remain a writable view of the pinned CPU buffer.
-    layer(idx);
-    auto id_info = ids.request();
-    auto map_info = mapping.request();
-    bool ids32 = ids.dtype().is(py::dtype::of<int32_t>());
-    bool ids64 = ids.dtype().is(py::dtype::of<int64_t>());
-    bool map32 = mapping.dtype().is(py::dtype::of<int32_t>());
-    bool map64 = mapping.dtype().is(py::dtype::of<int64_t>());
-    if (id_info.ndim != 2 || (!ids32 && !ids64)) throw py::value_error("topk IDs must be a 2D int32/int64 CPU array");
-    if (map_info.ndim != 1 || map_info.shape[0] != experts_ || (!map32 && !map64) || !mapping.writeable() ||
-        !(mapping.flags() & py::array::c_style))
-      throw py::value_error("mapping must be writable contiguous int32/int64 with shape (num_experts,)");
-    if (cap < 1) throw py::value_error("prefetch cap must be positive");
-    auto read_map = [&](Id e) -> Id {
-      auto ptr = static_cast<char*>(map_info.ptr) + e * map_info.itemsize;
-      return map32 ? read_scalar<int32_t>(ptr) : read_scalar<int64_t>(ptr);
-    };
-    auto write_map = [&](Id e, Id slot) {
-      auto ptr = static_cast<char*>(map_info.ptr) + e * map_info.itemsize;
-      if (map32) {
-        int32_t value = static_cast<int32_t>(slot);
-        std::memcpy(ptr, &value, sizeof(value));
-      } else
-        std::memcpy(ptr, &slot, sizeof(slot));
-    };
-    auto read_id = [&](Id r, Id c) -> Id {
-      auto ptr = static_cast<char*>(id_info.ptr) + r * id_info.strides[0] + c * id_info.strides[1];
-      return ids32 ? read_scalar<int32_t>(ptr) : read_scalar<int64_t>(ptr);
-    };
-    std::vector<Id> residents;
-    std::unordered_set<Id> slots;
-    py::set on_device;
-    for (Id e = 0; e < experts_; ++e) {
-      Id slot = read_map(e);
-      if (slot < -1 || slot >= experts_) throw py::value_error("invalid physical slot");
-      if (slot >= 0) {
-        if (!slots.insert(slot).second) throw py::value_error("duplicate physical slot");
-        residents.push_back(e);
-        on_device.add(py::int_(e));
-      }
-    }
-    Id nrows = id_info.shape[0], width = id_info.shape[1];
-    std::vector<std::vector<Id>> rows(nrows, std::vector<Id>(width));
-    std::vector<std::vector<double>> scores;
-    bool has_scores = !scores_obj.is_none();
-    if (has_scores) {
-      if (!py::isinstance<py::array>(scores_obj)) throw py::value_error("scores must be a CPU array");
-      auto arr = scores_obj.cast<py::array>();
-      auto info = arr.request();
-      bool f32 = arr.dtype().is(py::dtype::of<float>());
-      if (info.ndim != 2 || info.shape != id_info.shape || (!f32 && !arr.dtype().is(py::dtype::of<double>())))
-        throw py::value_error("scores must be float32/float64 with the same shape as IDs");
-      scores.assign(nrows, std::vector<double>(width));
-      for (Id r = 0; r < nrows; ++r)
-        for (Id c = 0; c < width; ++c) {
-          auto ptr = static_cast<char*>(info.ptr) + r * info.strides[0] + c * info.strides[1];
-          scores[r][c] = f32 ? read_scalar<float>(ptr) : read_scalar<double>(ptr);
-        }
-    }
-    py::set needed;
-    std::unordered_set<Id> protected_ids;
-    for (Id r = 0; r < nrows; ++r)
-      for (Id c = 0; c < width; ++c) {
-        Id e = read_id(r, c);
-        rows[r][c] = e;
-        if (e >= 0 && e < experts_) {
-          needed.add(py::int_(e));
-          protected_ids.insert(e);
-        } else if (prefetch) {
-          throw py::value_error("prefetch IDs must be valid experts");
-        }
-      }
-    using Clock = std::chrono::steady_clock;
-    Id observe_ns = 0, choose_ns = 0;
-    auto start = measure ? Clock::now() : Clock::time_point{};
-    if (!prefetch) observe_values(idx, rows, scores, has_scores);
-    if (measure && !prefetch)
-      observe_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-
-    // Keep CPython set iteration for exact slot assignment parity, including hash
-    // collisions. The per-expert loops, scoring and mapping updates run in C++.
-    py::set misses;
-    if (prefetch) {
-      std::vector<Id> candidates;
-      std::vector<double> best(experts_, -std::numeric_limits<double>::infinity());
-      for (Id r = 0; r < nrows; ++r)
-        for (Id c = 0; c < width; ++c) {
-          Id e = rows[r][c];
-          if (read_map(e) >= 0) continue;
-          double value = has_scores ? scores[r][c] : -static_cast<double>(c * nrows + r);
-          if (value > best[e]) {
-            if (best[e] == -std::numeric_limits<double>::infinity()) candidates.push_back(e);
-            best[e] = value;
-          }
-        }
-      std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
-      for (Id i = 0; i < std::min(cap, static_cast<Id>(candidates.size())); ++i) misses.add(py::int_(candidates[i]));
-    } else {
-      misses = py::reinterpret_steal<py::set>(PyNumber_Subtract(needed.ptr(), on_device.ptr()));
-      if (!misses) throw py::error_already_set();
-    }
-    auto hits = py::reinterpret_steal<py::set>(PyNumber_And(needed.ptr(), on_device.ptr()));
-    if (!hits) throw py::error_already_set();
-    Id reusable = 0;
-    for (Id e : residents)
-      if (!protected_ids.count(e)) ++reusable;
-    start = measure ? Clock::now() : Clock::time_point{};
-    auto victims = choose(idx, residents, protected_ids, py::len(misses));
-    if (measure) choose_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-    std::vector<std::pair<Id, Id>> loads;
-    for (auto item : misses) {
-      if (loads.size() >= victims.size()) break;
-      Id e = py::cast<Id>(item), victim = victims[loads.size()], slot = read_map(victim);
-      loads.emplace_back(slot, e);
-    }
-    py::dict result;
-    result["needed"] = needed;
-    result["on_device"] = on_device;  // Snapshot before eviction, for statistics.
-    result["already_there"] = hits;
-    result["need_to_load"] = misses;
-    result["planned_loads"] = loads;
-    result["reusable_count"] = reusable;
-    result["observe_ns"] = observe_ns;
-    result["choose_ns"] = choose_ns;
-    for (size_t i = 0; i < loads.size(); ++i) {
-      write_map(victims[i], -1);
-      write_map(loads[i].second, loads[i].first);
-    }
-    return result;
   }
 
   std::unordered_set<Id> observe_global(Id idx, const std::vector<Id>& counts, const py::object& score_obj) {
@@ -399,20 +265,12 @@ PYBIND11_MODULE(_vllm_ascend_lrc, m) {
       .def("close", &NativeCpuDispatcher::close, py::call_guard<py::gil_scoped_release>());
 #endif
   m.attr("api_version") = 3;
-  py::class_<LoadSubmitMigration>(m, "LoadSubmitMigration")
-      .def(py::init<py::object, py::object, py::object>())
-      .def("build_tasks", &LoadSubmitMigration::build_tasks)
-      .def("refresh_scale", &LoadSubmitMigration::refresh_scale)
-      .def("copy_batch", &LoadSubmitMigration::copy_batch)
-      .def("load", &LoadSubmitMigration::load);
   py::class_<Policy>(m, "Policy")
       .def(py::init<Id, Id, Id, double, double, double, double, double, bool>())
       .def("add_layer", &Policy::add_layer)
       .def("num_layers", &Policy::num_layers)
       .def("step", &Policy::step)
       .def("observe", &Policy::observe)
-      .def("plan", &Policy::plan, py::arg("layer_idx"), py::arg("ids").noconvert(), py::arg("scores"),
-           py::arg("mapping").noconvert(), py::arg("prefetch"), py::arg("cap"), py::arg("measure"))
       .def("observe_global", &Policy::observe_global)
       .def("choose", &Policy::choose)
       .def("hotness", &Policy::hotness)

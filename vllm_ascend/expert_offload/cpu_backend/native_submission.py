@@ -166,6 +166,7 @@ class NativePollWorker:
                 plan.native_dma_live = False
             _LOG.info("CPU MoE native dispatcher retired: submitted=%d completed=%d", *self.engine.stats())
             self._closed = True
+            atexit.unregister(self.close)
 
 
 class EagerSubmission:

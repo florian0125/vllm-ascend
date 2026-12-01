@@ -16,10 +16,6 @@ class TorchProxy:
  npu=NPU()
  def __getattr__(self,name):return getattr(real_torch,name)
 torch=TorchProxy()
-def stamp(record,name):
- if record is not None:record[name+'_ns']=time.monotonic_ns();record[name+'_cpu_ns']=time.thread_time_ns()
-module=types.ModuleType('vllm_ascend.expert_offload.dma_submit_timing');module.stamp=stamp;sys.modules[module.__name__]=module
-
 def definitions(path,names,env):
  tree=ast.parse(path.read_text());nodes=[n for n in tree.body if isinstance(n,(ast.ClassDef,ast.FunctionDef)) and n.name in names]
  assert len(nodes)==len(names),(path,names)
@@ -101,10 +97,18 @@ class Tests(unittest.TestCase):
  def test_cold_hook_covers_initial_and_late_layers(self):
   f=Fixture();m=f.manager;m.moe_layers=[f.layer];m.offload_config.cpu_moe=NS(balance_max_transfers=1,startup_affinity=NS(dma_cpu=1));m.num_device_experts_for_layer=lambda i:2;m.cache_policy=None
   m._cpu_moe_costs={};m._expert_dma_stream=object();f.layer.log2phy=real_torch.tensor([0,1,-1])
+  m.offload_config.expert_prefetch_enabled=False
   Transfer(m,f.layer,NS());self.assertIs(m._prepared_expert_h2d[0].layer,f.layer)
   late=copy.deepcopy(f.layer);m.moe_layers.append(late)
   for buffers in (m.w13_weights_cpu,m.w2_weights_cpu,*m.scale_cpu_buffers.values()):buffers.append([t.clone() for t in buffers[0]])
-  Transfer(m,late,NS());self.assertIs(m._prepared_expert_h2d[1].layer,late)
+  m.offload_config.expert_prefetch_enabled=True
+  mod=types.ModuleType("vllm_ascend.expert_offload.native_prefetch")
+  mod.NativeRouteState=lambda transfer:NS(transfer=transfer)
+  from unittest.mock import patch
+  with patch.dict(sys.modules,{mod.__name__:mod}):
+   attached=Transfer(m,late,NS())
+  self.assertIs(attached.native_prefetch.transfer,attached)
+  self.assertIs(m._prepared_expert_h2d[1].layer,late)
  def test_actual_prefetch_callback_gate_order_and_cleanup(self):
   tree=ast.parse((D/'routed_experts.py').read_text());node=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='prepare_prefetch')
   outer=ast.parse('def make(mgr,layer,hidden_states):\n prefetch_started_early=False\n def placeholder(): pass\n return prepare_prefetch,lambda:prefetch_started_early\n').body[0];outer.body[1]=node
@@ -132,22 +136,33 @@ class Tests(unittest.TestCase):
   executor=NS(layer_idx=0,backend=NS(_host_transfer=object(),submit=submit))
   result=namespace['prepare'](executor,hidden_states=real_torch.zeros((1,4)),topk_ids=real_torch.tensor([[0,2]]),topk_weights=real_torch.ones((1,2)),log2phy=real_torch.tensor([0,-1,-1]),before_weight_wait=lambda t:events.append('prefetch'))
   self.assertEqual(events,['submit','prefetch','weight-wait']);self.assertIs(result.cpu_task,task)
+ def test_graph_publishes_generation_and_retires_only_its_own_worker(self):
+  flag=real_torch.zeros(1,dtype=real_torch.int32);host=flag.clone()
+  context=NS()
+  owner=NS(register=lambda *args:42,close=lambda:None)
+  scope=dict(_WORKER=owner,_LOCK=threading.Lock(),_GRAPH_SLOTS=1)
+  definitions(D/'cpu_backend/poll_submission.py',{'record_submission','close'},scope)
+  backend=NS(_poll_sequence_used=0,_poll_sequence_slots=[(flag,host)])
+  self.assertEqual(scope['record_submission'](backend,None,None,context),42)
+  self.assertIs(context.device_flag,flag)
+  self.assertEqual(host.item(),1)
+  scope['close'](NS(close=lambda:None))
+  self.assertIs(scope['_WORKER'],owner)
+  scope['close'](owner)
+  self.assertIsNone(scope['_WORKER'])
  def test_paging_submits_each_prepared_expert(self):
-  for timed in (False,True):
-   with self.subTest(timed=timed):
-    f=Fixture();f.prepare();m=f.manager;events=[];plan=m._prepared_expert_h2d[0];build=plan.tasks
-    def selected(e,s):events.append(('build',e));return build(e,s)
-    plan.tasks=selected
-    def forbidden(*args):raise AssertionError('decode fell back to tensor metadata queries')
-    m._cached_expert_h2d_view=forbidden
-    class Recording(Transport):
-     def copy_batch(self,tasks,**kwargs):events.append(('mapping' if tasks[0].name=='log2phy' else 'copy',tasks[0].name));super().copy_batch(tasks,**kwargs)
-    m.h2d_transport=Recording()
-    timing={} if timed else None
-    m._load_expert_weights_into_slots(f.layer,0,[(0,2),(1,0)],timing=timing)
-    self.assertEqual([x[0] for x in events],['build','copy','build','copy'])
-    self.assertTrue((f.layer.w13_weight[0]==13).all() and (f.layer.w2_weight[1]==21).all())
-    if timed:self.assertEqual(len(timing['expert_submissions']),2)
+  f=Fixture();f.prepare();m=f.manager;events=[];plan=m._prepared_expert_h2d[0];build=plan.tasks
+  def selected(e,s):events.append(('build',e));return build(e,s)
+  plan.tasks=selected
+  def forbidden(*args):raise AssertionError('decode fell back to tensor metadata queries')
+  m._cached_expert_h2d_view=forbidden
+  class Recording(Transport):
+   def copy_batch(self,tasks,**kwargs):events.append(('mapping' if tasks[0].name=='log2phy' else 'copy',tasks[0].name));super().copy_batch(tasks,**kwargs)
+  m.h2d_transport=Recording()
+  m._load_expert_weights_into_slots(f.layer,0,[(0,2),(1,0)])
+  self.assertEqual([x[0] for x in events],['build','copy','build','copy'])
+  self.assertTrue((f.layer.w13_weight[0]==13).all() and (f.layer.w2_weight[1]==21).all())
+
  def test_prefill_uses_pool_and_never_decode_cache(self):
   f=Fixture();f.prepare();m=f.manager;plan=m._prepared_expert_h2d[0]
   plan.tasks=lambda *_: (_ for _ in ()).throw(AssertionError('prefill used decode plan'))

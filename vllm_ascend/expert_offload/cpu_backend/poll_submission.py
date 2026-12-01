@@ -32,12 +32,21 @@ def prepare(backend):
             _WORKER = NativePollWorker(device, backend.config.poll_cpu, backend.config.completion_cpu)
 
 
+def close(worker):
+    global _WORKER
+    with _LOCK:
+        worker.close()
+        if _WORKER is worker:
+            _WORKER = None
+
+
 def record_submission(backend, hidden, ready, context):
     slot = backend._poll_sequence_used
     if slot >= _GRAPH_SLOTS:
         raise RuntimeError("CPU input poll graph slot limit reached")
     backend._poll_sequence_used += 1
     device_flag, host_flag = backend._poll_sequence_slots[slot]
+    context.device_flag = device_flag
     result = _WORKER.register(backend, hidden, ready, host_flag, context)
     device_flag.add_(1)
     host_flag.copy_(device_flag, non_blocking=True)

@@ -24,19 +24,11 @@ def make_manager(events, fail=False):
     return manager
 
 
-@pytest.mark.parametrize('timed', [False, True])
-def test_first_expert_submitted_before_next_build_and_scales_last(timed):
+def test_first_expert_submitted_before_next_build_and_scales_last():
     events = []
     manager = make_manager(events)
-    timing = {} if timed else None
-    manager._load_expert_weights_into_slots(object(), 0, [(3, 9), (4, 8)], timing)
+    manager._load_expert_weights_into_slots(object(), 0, [(3, 9), (4, 8)])
     assert events == [('build', 9), ('copy', 9), ('build', 8), ('copy', 8), ('scale', 3), ('scale', 4)]
-    if timed:
-        first, second = timing['expert_submissions']
-        assert first['first_copy_call_return_ns'] <= second['descriptor_begin_ns']
-        assert timing['first_copy_call_enter_ns'] == first['first_copy_call_enter_ns']
-        assert timing['descriptor_end_ns'] <= timing['first_copy_call_enter_ns']
-        assert timing['batch_copy_return_ns'] >= second['batch_copy_return_ns']
 
 
 def test_submit_failure_stops_later_experts_and_scale_updates():

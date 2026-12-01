@@ -106,8 +106,8 @@ def check_mixed_cpu_dispatch():
             engine.bind_dma_channel(index, layer, addr(live), live.nbytes)
             return c
 
-        eager, replay = channel(4, True), channel(2, False)
-        steps = [(eager, 4), (eager, 1), (replay, 2), (replay, 2), (eager, 0), (eager, 3)]
+        eager, replay = channel(8, True), channel(8, False)
+        steps = [(eager, 8), (eager, 1), (replay, 8), (replay, 8), (eager, 0), (eager, 3)]
         for step, (c, n) in enumerate(steps, 1):
             c.rows[0] = n
             routes = [0, *np.flatnonzero(live < 0)]

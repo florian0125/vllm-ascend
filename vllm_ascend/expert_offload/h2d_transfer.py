@@ -89,17 +89,9 @@ class TorchCopyH2DTransport:
     def allocate_host_tensor(self, shape, dtype) -> torch.Tensor:
         return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
 
-    def copy_batch(self, tasks: list[H2DCopyTask], *, timing=None) -> None:
-        for index, task in enumerate(tasks):
-            if index == 0 and timing is not None:
-                from .dma_submit_timing import stamp
-                stamp(timing, 'first_copy_call_enter')
+    def copy_batch(self, tasks: list[H2DCopyTask]) -> None:
+        for task in tasks:
             task.destination.copy_(task.source, non_blocking=task.non_blocking)
-            if index == 0 and timing is not None:
-                stamp(timing, 'first_copy_call_return')
-
-    def copy_batch_timed(self, tasks, timing):
-        self.copy_batch(tasks, timing=timing)
 
     @staticmethod
     def synchronize(stream) -> None:

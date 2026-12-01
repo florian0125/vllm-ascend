@@ -1316,16 +1316,10 @@ class NPUWorker(WorkerBase):
                 # Profiler already initialized. Restart profiling but keep
                 # the original trace name from the first initialization.
                 self.profiler.start()
-            if os.environ.get("CPU_MOE_CLOCK_CALIBRATION") == "1":
-                from vllm_ascend.expert_offload.cpu_backend.clock_calibration import record_clock_calibration
-                record_clock_calibration("begin", self.profiler_config.torch_profiler_dir)
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
-            if os.environ.get("CPU_MOE_CLOCK_CALIBRATION") == "1":
-                from vllm_ascend.expert_offload.cpu_backend.clock_calibration import record_clock_calibration
-                record_clock_calibration("end", self.profiler_config.torch_profiler_dir)
             self.profiler.stop()
 
     def add_lora(self, lora_request: LoRARequest) -> bool:

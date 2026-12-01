@@ -67,3 +67,21 @@ def test_invalid_predictions_are_ignored_and_bad_mapping_rejected():
         p.plan_prefetch([[3]], [[1.]], [0, 0, 2, -1, -1, -1, -1, -1], 2)
     with pytest.raises(ValueError, match='cap'):
         p.plan_prefetch([[3]], [[1.]], mapping, 0)
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_wrong_prefetch_cannot_replace_a_demand_route(rows):
+    state = policy()
+    p = planner(state)
+    predicted = p.plan_prefetch([[5, 6]], [[.8, .2]], [0, 1, 2, -1, -1, -1, -1, -1], 1)
+    assert predicted.loads
+    ids = [[0, 3, 4, -1]] * rows
+    scores = [[.5, .25, .25, 0.0]] * rows
+    selected = p.plan(ids, scores, predicted.mapping)
+    for requested, weights, cpu_ids, cpu_weights in zip(ids, scores, selected.cpu_ids, selected.cpu_weights):
+        for eid, weight, cpu_id, cpu_weight in zip(requested, weights, cpu_ids, cpu_weights):
+            if eid >= 0 and selected.mapping[eid] < 0:
+                assert (cpu_id, cpu_weight) == (eid, weight)
+            else:
+                assert cpu_id == -1 and cpu_weight == 0
+    assert all(expert in (0, 3, 4) for _, expert in selected.loads)

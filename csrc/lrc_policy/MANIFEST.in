@@ -1,4 +1,3 @@
-include load_submit.h
 include native_dispatch.h
 include kt_dispatch_api.h
 include npu_prefetch_wait.cpp

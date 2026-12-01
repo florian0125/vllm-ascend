@@ -168,8 +168,6 @@ class ExpertOffloadManager:
         # Honor the requested prefetch setting. Host demand admission joins
         # the target's prefetch event before reading residency or publishing
         # its input-ready flag; C++ LRC serializes shared policy accesses.
-        self._host_prefetch_calls = 0
-        self._host_prefetch_loads = 0
         if self._host_hybrid_enabled and self.offload_config.expert_prefetch_enabled:
             logger.info("[HYBRID-HOST] prefetch enabled: host prefetch publishes weights/mapping before demand admission")
         if get_ascend_config().benchmark_route_stats_enabled is True:
@@ -3435,7 +3433,9 @@ class ExpertOffloadManager:
         """Release H2D backend resources; safe to call more than once."""
         native_dma = getattr(self, "_native_dma_worker", None)
         if native_dma is not None:
-            native_dma.close()
+            from .cpu_backend import poll_submission
+
+            poll_submission.close(native_dma)
             self._native_dma_worker = None
         if getattr(self, "_expert_dma_stream", None) is not None:
             self._synchronize_h2d(self._expert_dma_stream)
@@ -3576,51 +3576,19 @@ class ExpertOffloadManager:
             # float32 tensor and the extra device-to-device copy.
             layer.w13_weight_scale_fp32[slot].copy_(layer.w13_weight_scale.data[slot])
 
-    def _load_expert_weights_into_slots(self, layer, layer_idx, loads, timing=None):
+    def _load_expert_weights_into_slots(self, layer, layer_idx, loads):
         """Submit each expert before preparing the next, on the same stream."""
-        if timing is not None:
-            from .dma_submit_timing import stamp
-            timing['submission_mode'] = 'per_expert_pipeline'
-            timing['expert_submissions'] = []
         loads = list(loads)
         transport = self._get_h2d_transport()
-        for index, (slot, eid) in enumerate(loads):
-            expert_timing = None
-            if timing is not None:
-                expert_timing = {'slot': slot, 'expert': eid}
-                stamp(expert_timing, 'descriptor_begin')
-                if index == 0:
-                    stamp(timing, 'descriptor_begin')
+        for slot, eid in loads:
             tasks = self._build_expert_h2d_tasks(layer, layer_idx, eid, slot)
-            if timing is not None:
-                stamp(expert_timing, 'descriptor_end')
-                if index == 0:
-                    # The first-copy delay now includes only the first expert.
-                    stamp(timing, 'descriptor_end')
-            if timing is not None and hasattr(transport, 'copy_batch_timed'):
-                transport.copy_batch_timed(tasks, expert_timing)
-                if index == 0:
-                    for name in ('first_copy_call_enter', 'first_copy_call_return'):
-                        for suffix in ('_ns', '_cpu_ns'):
-                            key = name + suffix
-                            if key in expert_timing:
-                                timing[key] = expert_timing[key]
-            else:
-                transport.copy_batch(tasks)
-            if timing is not None:
-                stamp(expert_timing, 'batch_copy_return')
-                timing['expert_submissions'].append(expert_timing)
-        if timing is not None:
-            stamp(timing, 'batch_copy_return')
+            transport.copy_batch(tasks)
         # Keep derived NPU work behind all H2D submissions. The caller then
         # copies the mapping and publishes ready on this same DMA stream.
         plan = getattr(self, "_prepared_expert_h2d", {}).get(layer_idx)
         if plan is None or not plan.provides_fp32_scale:
             for slot, _ in loads:
                 self._refresh_expert_fp32_scale(layer, slot)
-        if timing is not None:
-            stamp(timing, 'scale_refresh_return')
-
 
     def _load_expert_weights_into_slot(self, layer, layer_idx, eid, slot):
         """Compatibility wrapper for loading one expert into one device slot."""
@@ -4097,12 +4065,6 @@ class ExpertOffloadManager:
             # call; on MemFabric it also retires the in-flight sparse-copy
             # descriptors. Still load-bearing under replay.
             self._synchronize_h2d(stream=self.load_stream)
-            if is_prefetch and getattr(self, "_host_hybrid_enabled", False):
-                self._host_prefetch_calls += 1
-                self._host_prefetch_loads += len(planned_loads)
-                if self._host_prefetch_calls == 1 or self._host_prefetch_calls % 1024 == 0:
-                    logger.info("[HYBRID-HOST] prefetch completed calls=%d loads=%d",
-                                self._host_prefetch_calls, self._host_prefetch_loads)
 
     def _preload_hot_experts(self):
         """Preload each layer's top-N hot experts into device resident slots

@@ -52,6 +52,11 @@ class HostExpertTransfer:
             getattr(lrc, "_native", None), [0.0] * manager.num_total_experts, fixed, extra,
         )
 
+        if manager.offload_config.expert_prefetch_enabled:
+            from .native_prefetch import NativeRouteState
+
+            self.native_prefetch = NativeRouteState(self)
+
     def context(self):
         return HostTransferContext(self)
 
@@ -73,6 +78,3 @@ def attach_host_transfers(manager):
         executor = getattr(layer, "_hybrid_expert_executor", None)
         if executor is not None:
             executor.backend._host_transfer = HostExpertTransfer(manager, layer, executor.backend)
-            if manager.offload_config.expert_prefetch_enabled:
-                from .native_prefetch import NativeRouteState
-                executor.backend._host_transfer.native_prefetch = NativeRouteState(executor.backend._host_transfer)
